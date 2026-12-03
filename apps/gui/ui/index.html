@@ -142,6 +142,18 @@
           </div>
         </div>
 
+        <!-- BrowserSkill Missing / Disconnected Alert Banner -->
+        <div class="dep-banner hidden" id="bsk-missing-banner" style="margin-bottom:14px;">
+          <div class="dep-banner-head">
+            <strong id="bsk-banner-title">未检测到 BrowserSkill (bsk) 或浏览器扩展未连接</strong>
+            <div class="dep-banner-actions">
+              <button class="btn btn-primary btn-sm" id="btn-banner-bsk-guide" type="button">查看安装指引</button>
+              <button class="btn btn-ghost btn-sm" id="btn-banner-bsk-check" type="button">立即检测</button>
+            </div>
+          </div>
+          <div class="dep-banner-desc" id="bsk-banner-desc">当前已启用 BrowserSkill 浏览器后端，但本机缺少 bsk CLI (>= 0.6.0) 或 Chrome 扩展未连接。</div>
+        </div>
+
         <!-- 4 Service Health Cards -->
         <div class="cards">
           <div class="card" id="card-fs">

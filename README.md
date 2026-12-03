@@ -2,7 +2,8 @@
 
 A high-performance, secure Remote PC Model Context Protocol (MCP) Gateway implemented in Rust. It provides a single-binary multi-subcommand core, streamable HTTP MCP gateway with OAuth 2.1 authorization, Win32 Job Object lifecycle supervision, and a native desktop GUI console.
 
-For in-depth architectural and implementation details, see [`docs/architecture-design.md`](./docs/architecture-design.md).
+For in-depth architectural and implementation details, see [`docs/architecture-design.md`](./docs/architecture-design.md).  
+For complete environment prerequisites, configuration fields, and BrowserSkill (`bsk`) installation steps (AI-readable setup guide), see [`docs/setup-and-environment.md`](./docs/setup-and-environment.md).
 
 ---
 
@@ -14,7 +15,7 @@ For in-depth architectural and implementation details, see [`docs/architecture-d
 - **Built-in Fast Filesystem MCP**: 18 filesystem tools powered by embedded ripgrep (`ignore`, `grep-searcher`, `grep-regex`) with an 8 MiB response budget guard and structured audit logging.
 - **Tunnels & Bridge**: Built-in Cloudflare Tunnel management (with automatic bypass for Clash/Mihomo `198.18.0.0/15` Fake-IP ranges) and resilient OpenSSH `-R` reverse tunnel supervision with auto-reconnect backoff.
 - **Native Desktop GUI (`apps/gui`)**: Tauri v2 desktop console and system tray with zero Node frontend build dependencies. Features single-instance auto-wake, seamless background attach, live AI command activity streaming, and automatic WebView2 memory release on window close.
-- **Optional Chrome DevTools Broker**: On-demand sidecar manager for `chrome-devtools-mcp` with Job Object lifecycle supervision and `select_page` isolation.
+- **Pluggable Browser Broker (`crates/chrome-broker`)**: Supports both `chrome-devtools-mcp` (CDP `:9222`, `select_page` isolation) and **BrowserSkill (`bsk` 0.6.0+)** (real logged-in Chrome/Edge profile via extension, managed `bsk daemon` under Win32 Job Object, `scope`/`owner` multi-tenant isolation, and unified `AllowedRoots` file-path guard).
 
 ---
 
@@ -44,8 +45,9 @@ remote-pc-mcp-gateway-rs/
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) (1.78+ recommended, 2021 edition)
-- (Windows GUI) Microsoft Visual C++ Build Tools & WebView2 runtime (pre-installed on Windows 10/11)
+- [Rust](https://rustup.rs/) (1.78+ recommended, `stable-x86_64-pc-windows-gnu` on Windows)
+- (Windows GUI) WebView2 Runtime (pre-installed on Windows 10/11)
+- (Workbench / Tunnels / Browser) PowerShell 7 (`pwsh.exe`), Git, optional `cloudflared.exe` / OpenSSH Client, and for browser automation either Node.js (`chromeDevtools` backend) or **BrowserSkill `bsk.exe` (>= 0.6.0) + BrowserSkill Chrome/Edge extension** (`bsk` backend). See [`docs/setup-and-environment.md`](./docs/setup-and-environment.md) for exact install commands and verification steps.
 
 ### Building & Testing
 

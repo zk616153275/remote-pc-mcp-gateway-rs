@@ -162,8 +162,8 @@ const I18N = {
     swDgDesc: "首次遇到 rm -rf、Remove-Item -Recurse、git reset --hard 自动拦截，10 分钟内原样重发才放行。",
     swCmdTitle: "AI Workbench 命令工作台与只读 Git",
     swCmdDesc: "允许在授权目录内执行 PowerShell 7 命令（Win32 Job Object 自动清理进程树）。",
-    swChromeTitle: "Chrome DevTools MCP Sidecar",
-    swChromeDesc: "按需懒加载上游 chrome-devtools-mcp（需本机 Chrome 开启 --remote-debugging-port=9222）。",
+    swChromeTitle: "浏览器自动化（Chrome / BrowserSkill）",
+    swChromeDesc: "支持 Chrome DevTools（9222）或 BrowserSkill（需安装 bsk CLI 与 Chrome 扩展，复用真实登录态）。",
     btnSaveRoots: "保存目录与守卫设置",
     logsTitle: "启动与隧道实时终端",
     btnCopyLogs: "复制日志",
@@ -331,8 +331,8 @@ const I18N = {
     swDgDesc: "Intercepts first rm -rf / Remove-Item -Recurse / git reset --hard; exact retry within 10 min runs once.",
     swCmdTitle: "AI Workbench & Read-Only Git",
     swCmdDesc: "Run PowerShell 7 commands supervised by Win32 Job Objects inside allowed roots.",
-    swChromeTitle: "Chrome DevTools MCP Sidecar",
-    swChromeDesc: "Lazy-load upstream chrome-devtools-mcp (requires Chrome --remote-debugging-port=9222).",
+    swChromeTitle: "Browser Automation (Chrome / BrowserSkill)",
+    swChromeDesc: "Supports Chrome DevTools (:9222) or BrowserSkill (requires bsk CLI & Chrome extension for logged-in sessions).",
     btnSaveRoots: "Save Roots & Guards",
     logsTitle: "Startup & Tunnel Terminal",
     btnCopyLogs: "Copy Logs",
@@ -714,12 +714,55 @@ function applyEnvUi(env) {
 let lastBskProbe = null;
 let bskAutoCheckTimer = null;
 
+function updateBskDashboardBanner() {
+  const banner = $("bsk-missing-banner");
+  if (!banner) return;
+  const enabled = Boolean($("chk-chrome")?.checked);
+  const isBsk = ($("cfg-chrome-backend")?.value || currentConfig?.gateway?.chromeBackend) === "bsk";
+  const show = enabled && isBsk && lastBskProbe && !lastBskProbe.ready;
+  banner.classList.toggle("hidden", !show);
+  if (!show) return;
+
+  const titleEl = $("bsk-banner-title");
+  const descEl = $("bsk-banner-desc");
+  if (!lastBskProbe.installed) {
+    titleEl.textContent = isZh
+      ? "未检测到 BrowserSkill (bsk.exe)，浏览器自动化暂不可用"
+      : "BrowserSkill (bsk.exe) not installed";
+    descEl.textContent = isZh
+      ? "当前已选择 BrowserSkill 后端，需先下载安装 bsk CLI (>= 0.6.0) 并在 Chrome/Edge 安装 BrowserSkill 扩展（详见 docs/setup-and-environment.md）。"
+      : "Install bsk CLI (>= 0.6.0) and the BrowserSkill Chrome/Edge extension (see docs/setup-and-environment.md).";
+  } else if (lastBskProbe.versionSkew) {
+    titleEl.textContent = isZh
+      ? "BrowserSkill CLI 与 Chrome 扩展协议版本不匹配"
+      : "BrowserSkill protocol version mismatch";
+    descEl.textContent = isZh
+      ? "请运行 bsk update 升级 CLI 并更新浏览器中的 BrowserSkill 扩展至 0.6.0+，然后点击「立即检测」。"
+      : "Run `bsk update` and update the BrowserSkill extension to 0.6.0+, then click Check.";
+  } else if (!lastBskProbe.daemonRunning) {
+    titleEl.textContent = isZh
+      ? "BrowserSkill Daemon 未运行（请保存设置并启动/重启服务）"
+      : "BrowserSkill daemon is not running (start or restart services)";
+    descEl.textContent = lastBskProbe.error || (isZh
+      ? "启动服务后本程序会自动托管 bsk daemon，随后浏览器扩展将自动连接。"
+      : "Starting services automatically launches the managed bsk daemon.");
+  } else {
+    titleEl.textContent = isZh
+      ? "未检测到 BrowserSkill Chrome 扩展连接"
+      : "BrowserSkill Chrome extension not connected";
+    descEl.textContent = isZh
+      ? "bsk daemon 已运行，请在 Chrome / Edge 中安装并开启「BrowserSkill」扩展开关，然后点击「立即检测」。"
+      : "bsk daemon is running; install and enable the BrowserSkill extension in Chrome/Edge, then click Check.";
+  }
+}
+
 function updateBskPanelVisibility() {
   const panel = $("bsk-status-panel");
   const sel = $("cfg-chrome-backend");
   if (!panel || !sel) return;
   const isBsk = sel.value === "bsk";
   panel.classList.toggle("hidden", !isBsk);
+  updateBskDashboardBanner();
 }
 
 function renderBskProbe(probe) {
@@ -770,6 +813,7 @@ function renderBskProbe(probe) {
     hintEl.textContent = lines.join(" | ");
     hintEl.classList.remove("hidden");
   }
+  updateBskDashboardBanner();
 }
 
 async function checkBskConnectivity(manual = false) {
@@ -2143,6 +2187,9 @@ $("cfg-chrome-backend")?.addEventListener("change", () => {
 });
 $("btn-check-bsk")?.addEventListener("click", () => checkBskConnectivity(true));
 $("btn-bsk-install-guide")?.addEventListener("click", () => openDepModal("bsk"));
+$("btn-banner-bsk-check")?.addEventListener("click", () => checkBskConnectivity(true));
+$("btn-banner-bsk-guide")?.addEventListener("click", () => openDepModal("bsk"));
+$("chk-chrome")?.addEventListener("change", () => updateBskDashboardBanner());
 $("btn-copy-cf-cmd").addEventListener("click", async () => {
   await navigator.clipboard.writeText("winget install --id Cloudflare.cloudflared -e");
   toast(t("toastCopied"));
