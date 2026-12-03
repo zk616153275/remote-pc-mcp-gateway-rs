@@ -29,7 +29,7 @@ jobs:
       - name: Package Windows Zip
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist/windows/config -Force
+          New-Item -ItemType Directory -Path dist/windows/config, dist/windows/docs -Force
           Copy-Item target/release/rpc-mcp.exe dist/windows/
           Copy-Item target/release/rpc-mcp-gui.exe dist/windows/
           Copy-Item Start-Agent.bat dist/windows/
@@ -38,6 +38,7 @@ jobs:
           Copy-Item Stop-Agent.bat dist/windows/
           Copy-Item Stop-Agent.ps1 dist/windows/
           Copy-Item config/config.example.json dist/windows/config/
+          Copy-Item docs/setup-and-environment.md dist/windows/docs/
           Copy-Item README.md dist/windows/
           Compress-Archive -Path dist/windows/* -DestinationPath remote-pc-mcp-gateway-windows-x86_64.zip
 
@@ -66,9 +67,10 @@ jobs:
 
       - name: Package Linux Archive
         run: |
-          mkdir -p dist/linux/config
+          mkdir -p dist/linux/config dist/linux/docs
           cp target/x86_64-unknown-linux-musl/release/rpc-mcp dist/linux/
           cp config/config.example.json dist/linux/config/
+          cp docs/setup-and-environment.md dist/linux/docs/
           cp README.md dist/linux/
           tar -czvf remote-pc-mcp-gateway-linux-x86_64-musl.tar.gz -C dist/linux .
 

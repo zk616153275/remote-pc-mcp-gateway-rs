@@ -41,6 +41,16 @@ remote-pc-mcp-gateway-rs/
 
 ---
 
+## Quick Start (GitHub Release — No Rust Required)
+
+1. Download and extract `remote-pc-mcp-gateway-windows-x86_64.zip` from GitHub Releases.
+2. Double-click **`Start-GUI.bat`** to open the desktop console (auto-generates `config\config.local.json` and random secrets on first run).
+3. Add at least one allowed workspace folder in **Roots & Guards**, and click **Download cloudflared** if using Cloudflare Tunnel mode.
+4. *(Optional)* For logged-in browser automation via **BrowserSkill (`bsk`)**, install `bsk` CLI (>= 0.6.0) + the BrowserSkill Chrome/Edge extension (see [`docs/setup-and-environment.md`](./docs/setup-and-environment.md)), then select `BrowserSkill (bsk) MCP` in **Roots & Guards**.
+5. Click **Start Services**, copy the generated **MCP Server URL** and **Owner Approval Key**, and paste them into ChatGPT or Google Gemini.
+
+---
+
 ## Quick Build & Testing
 
 ### Prerequisites

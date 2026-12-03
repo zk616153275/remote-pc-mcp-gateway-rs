@@ -4,6 +4,25 @@
 
 ---
 
+## 0. 从 GitHub Release 5 步快速上手（无需安装 Rust）
+
+1. **下载并解压**：从 GitHub Releases 下载 `remote-pc-mcp-gateway-windows-x86_64.zip` 并解压到本地目录（如 `D:\Apps\remote-pc-mcp-gateway`）。
+   - 如果 Windows 对下载的脚本弹出「未知发布者」安全警告，在解压目录运行一次：
+     ```powershell
+     Get-ChildItem *.bat,*.ps1,*.exe | Unblock-File
+     ```
+2. **启动桌面控制台**：双击 **`Start-GUI.bat`**（首次运行会自动初始化 `config\config.local.json` 并生成随机 OAuth/Approval 密钥，无需手写 JSON）。
+3. **补齐必需依赖与授权目录**：
+   - 在 **「目录与守卫」** 中添加至少一个允许 AI 访问的工作区目录（禁止盘符根目录和用户主目录）；
+   - 若使用默认的 Cloudflare 隧道模式，点击界面提示中的 **「一键下载 cloudflared」**（自动落盘至 `tools\cloudflared.exe`）；
+   - 如需执行终端命令，确保已安装 PowerShell 7（`winget install --id Microsoft.PowerShell -e`）。
+4. **（可选）启用浏览器自动化**：
+   - **推荐（BrowserSkill 真实登录态）**：先按第 3.2 节安装 `bsk.exe`（>= 0.6.0）与 Chrome/Edge BrowserSkill 扩展，再在 GUI「目录与守卫」中把浏览器后端切换为 `BrowserSkill (bsk) MCP` 并保存；
+   - **或默认（Chrome DevTools）**：安装 Node.js LTS 并按第 3.1 节启动带 `--remote-debugging-port=9222` 的独立 Chrome。
+5. **启动服务并绑定 AI**：点击右上角 **「启动服务」**，等待顶部状态与 BrowserSkill 连通性自动变绿，复制首页的 **`MCP Server URL`** 与 **`Owner Approval Key`**，填入 ChatGPT 或 Google Gemini 的自定义 MCP 连接即可。
+
+---
+
 ## 1. 环境依赖总览
 
 | 组件 / 依赖 | 是否必需 | 适用场景 | 最低版本 / 校验命令 | 安装方式 |
