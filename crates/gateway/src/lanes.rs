@@ -1,3 +1,4 @@
+use rpc_mcp_core::browser_policy::is_browser_tool_name;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,7 +27,7 @@ impl ServiceLanes {
     pub fn lane_for_tool(name: &str) -> &'static str {
         if name == "wait" {
             "wait"
-        } else if name.starts_with("chrome_") {
+        } else if is_browser_tool_name(name) {
             "chrome"
         } else if name.starts_with("git_") {
             "git"
@@ -91,5 +92,7 @@ mod tests {
         assert_eq!(ServiceLanes::lane_for_tool("run_command"), "cmd");
         assert_eq!(ServiceLanes::lane_for_tool("git_status"), "git");
         assert_eq!(ServiceLanes::lane_for_tool("chrome_list_pages"), "chrome");
+        assert_eq!(ServiceLanes::lane_for_tool("bsk_session"), "chrome");
+        assert_eq!(ServiceLanes::lane_for_tool("bsk_interact"), "chrome");
     }
 }

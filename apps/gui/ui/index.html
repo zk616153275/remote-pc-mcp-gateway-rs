@@ -78,6 +78,7 @@
           <button class="env-chip" id="env-cf" type="button" data-dep="cf" title="Cloudflared（点击一键下载或安装）"><i></i>Cloudflared</button>
           <button class="env-chip" id="env-ssh" type="button" data-dep="ssh" title="OpenSSH（点击查看安装指引）"><i></i>OpenSSH</button>
           <button class="env-chip" id="env-node" type="button" data-dep="node" title="Node.js（点击查看安装指引）"><i></i>Node</button>
+          <button class="env-chip" id="env-bsk" type="button" data-dep="bsk" title="BrowserSkill CLI 与 Chrome 扩展（点击查看安装指引）"><i></i>BrowserSkill</button>
         </div>
       </div>
 
@@ -473,10 +474,30 @@
           </div>
           <div class="switch-row">
             <div>
-              <div class="sw-title" data-i18n="swChromeTitle">Chrome DevTools MCP Sidecar</div>
-              <div class="sw-desc" data-i18n="swChromeDesc">按需懒加载上游 chrome-devtools-mcp（需本机 Chrome 开启 --remote-debugging-port=9222）。</div>
+              <div class="sw-title" data-i18n="swChromeTitle">浏览器自动化（Chrome / BrowserSkill）</div>
+              <div class="sw-desc" data-i18n="swChromeDesc">按需懒加载浏览器 MCP 后端：支持 Chrome DevTools（9222）或 BrowserSkill（复用真实登录态，需安装 Chrome 扩展）。</div>
             </div>
             <label class="switch"><input type="checkbox" id="chk-chrome"><span></span></label>
+          </div>
+          <div class="field" style="margin-top:10px;">
+            <label for="cfg-chrome-backend">浏览器后端引擎（保存并重启服务生效）</label>
+            <select id="cfg-chrome-backend">
+              <option value="chromeDevtools">Chrome DevTools MCP（标准 CDP :9222）</option>
+              <option value="bsk">BrowserSkill (bsk) MCP（真实登录态 · 需 Chrome 扩展）</option>
+            </select>
+          </div>
+          <div id="bsk-status-panel" class="hidden" style="margin-top:10px;padding:12px 14px;border-radius:10px;border:1px solid var(--border);background:var(--bg-soft);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+              <div>
+                <div style="font-weight:600;font-size:13px;" id="bsk-status-title">BrowserSkill 扩展连通性：检测中…</div>
+                <div style="font-size:12px;color:var(--muted);margin-top:3px;" id="bsk-status-meta">需要本机安装 bsk (&gt;= 0.6.0) 并在 Chrome / Edge 安装启用 BrowserSkill 插件。</div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <button class="btn btn-secondary" type="button" id="btn-check-bsk">立即检测连通性</button>
+                <button class="btn btn-ghost" type="button" id="btn-bsk-install-guide">安装指引</button>
+              </div>
+            </div>
+            <div id="bsk-status-hint" class="hidden" style="margin-top:8px;padding:8px 10px;border-radius:8px;font-size:12px;background:rgba(245,158,11,0.12);color:var(--warn-text, #d97706);line-height:1.5;"></div>
           </div>
           <div class="save-bar">
             <button class="btn btn-primary" id="btn-save-roots" data-i18n="btnSaveRoots">保存目录与守卫设置</button>

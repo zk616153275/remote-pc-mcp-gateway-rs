@@ -6,9 +6,10 @@ use rpc_mcp_bridge::{
     RuntimeStatus, SshTunnelOptions,
 };
 use rpc_mcp_chrome_broker::{
-    build_router as build_chrome_router, serve_chrome_broker, ChromeBrokerConfig,
+    build_router as build_chrome_router, serve_chrome_broker, BskDaemonSupervisor,
+    ChromeBrokerConfig,
 };
-use rpc_mcp_core::config::AppConfig;
+use rpc_mcp_core::config::{AppConfig, BskConfig, ChromeBackendKind};
 use rpc_mcp_core::instance_lock::InstanceLock;
 use rpc_mcp_core::path_guard::AllowedRoots;
 use rpc_mcp_fs::{serve_fs_mcp, FsServerConfig};
@@ -19,6 +20,7 @@ use rpc_mcp_gateway::{
 use rpc_mcp_workbench::{run_job_runner, serve_workbench, WorkbenchConfig};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -114,7 +116,7 @@ enum Commands {
         pwsh: String,
     },
 
-    /// Run Chrome DevTools MCP sidecar broker (wraps upstream chrome-devtools-mcp 1.14+)
+    /// Run Browser MCP sidecar broker (wraps chrome-devtools-mcp or BrowserSkill bsk mcp)
     ChromeBroker {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -122,6 +124,10 @@ enum Commands {
         port: u16,
         #[arg(long, default_value_t = 9222)]
         cdp_port: u16,
+        #[arg(long, default_value = "chromeDevtools")]
+        backend: String,
+        #[arg(long, default_value = "bsk")]
+        bsk_bin: String,
         #[arg(long, env = "LOCAL_CHROME_MCP_TOKEN")]
         token: Option<String>,
         #[arg(long)]
@@ -344,10 +350,25 @@ async fn main() -> Result<()> {
             host,
             port,
             cdp_port,
+            backend,
+            bsk_bin,
             token,
             audit_log,
         } => {
-            let mut cfg = ChromeBrokerConfig::default_npx(port, cdp_port);
+            let mut cfg = if backend.eq_ignore_ascii_case("bsk") {
+                let bsk_cfg = BskConfig {
+                    bin: bsk_bin,
+                    ..BskConfig::default()
+                };
+                let mut c = ChromeBrokerConfig::default_bsk(port, &bsk_cfg);
+                match BskDaemonSupervisor::start(&bsk_cfg).await {
+                    Ok(sup) => c.bsk_daemon = Some(Arc::new(sup)),
+                    Err(e) => warn!("Failed to start managed bsk daemon: {e}"),
+                }
+                c
+            } else {
+                ChromeBrokerConfig::default_npx(port, cdp_port)
+            };
             cfg.host = host;
             cfg.bearer_token = token.filter(|s| !s.is_empty());
             cfg.audit_log =
@@ -418,6 +439,7 @@ async fn main() -> Result<()> {
 
             let mut chrome_ok = false;
             let mut chrome_backend = None;
+            let mut bsk_daemon: Option<Arc<BskDaemonSupervisor>> = None;
             let chrome_token = if !cfg.tokens.chrome_token.trim().is_empty() {
                 cfg.tokens.chrome_token.clone()
             } else if is_vps {
@@ -434,10 +456,29 @@ async fn main() -> Result<()> {
             if cfg.gateway.enable_chrome {
                 match TcpListener::bind(("127.0.0.1", cfg.local_ports.chrome_mcp)).await {
                     Ok(ch_listener) => {
-                        let mut ch_cfg = ChromeBrokerConfig::default_npx(
-                            cfg.local_ports.chrome_mcp,
-                            cfg.local_ports.chrome_cdp,
-                        );
+                        let mut ch_cfg = match cfg.gateway.chrome_backend {
+                            ChromeBackendKind::Bsk => {
+                                let mut c = ChromeBrokerConfig::default_bsk(
+                                    cfg.local_ports.chrome_mcp,
+                                    &cfg.bsk,
+                                );
+                                match BskDaemonSupervisor::start(&cfg.bsk).await {
+                                    Ok(sup) => {
+                                        let sup = Arc::new(sup);
+                                        c.bsk_daemon = Some(Arc::clone(&sup));
+                                        bsk_daemon = Some(sup);
+                                    }
+                                    Err(e) => {
+                                        warn!("Managed bsk daemon startup failed (continuing with broker): {e}");
+                                    }
+                                }
+                                c
+                            }
+                            ChromeBackendKind::ChromeDevtools => ChromeBrokerConfig::default_npx(
+                                cfg.local_ports.chrome_mcp,
+                                cfg.local_ports.chrome_cdp,
+                            ),
+                        };
                         ch_cfg.bearer_token = if chrome_token.is_empty() {
                             None
                         } else {
@@ -452,7 +493,8 @@ async fn main() -> Result<()> {
                         chrome_backend = Some(backend);
                         chrome_ok = true;
                         info!(
-                            "READY rpc-mcp-chrome-broker listening on http://127.0.0.1:{}",
+                            "READY rpc-mcp-chrome-broker (backend={}) listening on http://127.0.0.1:{}",
+                            cfg.gateway.chrome_backend.as_str(),
                             cfg.local_ports.chrome_mcp
                         );
                     }
@@ -630,6 +672,9 @@ async fn main() -> Result<()> {
             }
             if let Some(ref backend) = chrome_backend {
                 backend.shutdown().await;
+            }
+            if let Some(ref sup) = bsk_daemon {
+                sup.shutdown().await;
             }
         }
 

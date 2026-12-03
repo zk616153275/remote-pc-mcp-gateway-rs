@@ -1,3 +1,4 @@
+use crate::bsk_daemon::{probe_bsk_status, BskDaemonSupervisor};
 use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -5,8 +6,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rpc_mcp_core::audit::{full_target, summarize_target, AuditLog, AuditMeta};
+use rpc_mcp_core::browser_policy::{
+    public_browser_tool_name, resolve_bsk_bin, validate_browser_tool_paths_fs,
+};
+use rpc_mcp_core::config::{BskConfig, ChromeBackendKind};
 use rpc_mcp_core::path_guard::AllowedRoots;
-use rpc_mcp_core::{constant_time_eq, extract_bearer_token};
+use rpc_mcp_core::{constant_time_eq, extract_bearer_token, ChildJobGuard};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -14,7 +19,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdin, Command};
@@ -27,7 +32,6 @@ const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 fn extract_jsonrpc_id_fast(line: &str) -> Option<u64> {
     let bytes = line.as_bytes();
     let needle = b"\"id\"";
-    // Check prefix and suffix windows since JSON-RPC `"id"` appears near either end
     let windows: [&[u8]; 2] = [
         &bytes[..bytes.len().min(4096)],
         &bytes[bytes.len().saturating_sub(4096)..],
@@ -64,16 +68,33 @@ fn extract_jsonrpc_id_fast(line: &str) -> Option<u64> {
     None
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ChromeBrokerConfig {
     pub host: String,
     pub port: u16,
     pub bearer_token: Option<String>,
+    pub backend: ChromeBackendKind,
     pub command: String,
     pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
     pub timeout_ms: u64,
     pub audit_log: Option<PathBuf>,
     pub allowed_roots: Option<AllowedRoots>,
+    pub bsk: Option<BskConfig>,
+    pub bsk_daemon: Option<Arc<BskDaemonSupervisor>>,
+}
+
+impl std::fmt::Debug for ChromeBrokerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChromeBrokerConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("backend", &self.backend)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 impl ChromeBrokerConfig {
@@ -89,6 +110,7 @@ impl ChromeBrokerConfig {
             host: "127.0.0.1".into(),
             port,
             bearer_token: None,
+            backend: ChromeBackendKind::ChromeDevtools,
             command: cmd,
             args: vec![
                 "-y".into(),
@@ -96,65 +118,47 @@ impl ChromeBrokerConfig {
                 "--browserUrl".into(),
                 format!("http://127.0.0.1:{cdp_port}"),
             ],
+            env: Vec::new(),
             timeout_ms: 120_000,
             audit_log: None,
             allowed_roots: None,
+            bsk: None,
+            bsk_daemon: None,
         }
     }
-}
 
-#[cfg(windows)]
-struct WinJobGuard {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-#[cfg(windows)]
-unsafe impl Send for WinJobGuard {}
-#[cfg(windows)]
-unsafe impl Sync for WinJobGuard {}
-
-#[cfg(windows)]
-impl WinJobGuard {
-    fn attach_child(child: &Child) -> Option<Self> {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-
-        let raw_handle = child.raw_handle()?;
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return None;
-            }
-            let mut limit: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &limit as *const _ as *const _,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            ) == 0
-            {
-                CloseHandle(job);
-                return None;
-            }
-            if AssignProcessToJobObject(job, raw_handle as _) == 0 {
-                CloseHandle(job);
-                return None;
-            }
-            Some(Self { handle: job })
+    /// Configuration supervising local BrowserSkill (`bsk mcp`) with `BSK_AUTO_START=0`.
+    pub fn default_bsk(port: u16, bsk: &BskConfig) -> Self {
+        let bin = resolve_bsk_bin(&bsk.bin);
+        let mut env = vec![("BSK_AUTO_START".to_string(), "0".to_string())];
+        if !bsk.home.trim().is_empty() {
+            env.push(("BSK_HOME".to_string(), bsk.home.trim().to_string()));
         }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WinJobGuard {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        if bsk.daemon_idle_secs > 0 {
+            env.push((
+                "BSK_DAEMON_IDLE".to_string(),
+                format!("{}s", bsk.daemon_idle_secs),
+            ));
+        }
+        if bsk.session_idle_secs > 0 {
+            env.push((
+                "BSK_SESSION_IDLE".to_string(),
+                format!("{}s", bsk.session_idle_secs),
+            ));
+        }
+        Self {
+            host: "127.0.0.1".into(),
+            port,
+            bearer_token: None,
+            backend: ChromeBackendKind::Bsk,
+            command: bin,
+            args: vec!["mcp".into()],
+            env,
+            timeout_ms: 120_000,
+            audit_log: None,
+            allowed_roots: None,
+            bsk: Some(bsk.clone()),
+            bsk_daemon: None,
         }
     }
 }
@@ -165,8 +169,7 @@ struct RunningSidecar {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingMap,
-    #[cfg(windows)]
-    _job: Option<WinJobGuard>,
+    _job: Option<ChildJobGuard>,
 }
 
 pub struct SidecarBackend {
@@ -196,7 +199,7 @@ impl SidecarBackend {
             if running.child.try_wait().ok().flatten().is_none() {
                 return Ok((Arc::clone(&running.stdin), Arc::clone(&running.pending)));
             }
-            warn!("Chrome sidecar exited unexpectedly; respawning");
+            warn!("Browser MCP sidecar exited unexpectedly; respawning");
             *guard = None;
         }
 
@@ -206,25 +209,36 @@ impl SidecarBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for (k, v) in &self.cfg.env {
+            cmd.env(k, v);
+        }
 
         #[cfg(windows)]
         {
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn chrome sidecar: {}", self.cfg.command))?;
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn browser sidecar ({}): {}",
+                self.cfg.backend.as_str(),
+                self.cfg.command
+            )
+        })?;
 
         #[cfg(windows)]
-        let job = WinJobGuard::attach_child(&child);
+        let job = child
+            .raw_handle()
+            .and_then(|h| ChildJobGuard::attach_raw_handle(h as *mut std::ffi::c_void));
+        #[cfg(not(windows))]
+        let job = ChildJobGuard::attach_raw_handle(std::ptr::null_mut());
 
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
                 let mut err_lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = err_lines.next_line().await {
                     if !line.trim().is_empty() {
-                        warn!("chrome sidecar stderr: {line}");
+                        warn!("browser sidecar stderr: {line}");
                     }
                 }
             });
@@ -242,12 +256,11 @@ impl SidecarBackend {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.len() > MAX_RESPONSE_BYTES {
-                    // Extract numeric JSON-RPC id without parsing the oversized payload
                     let id = extract_jsonrpc_id_fast(&line);
                     if let Some(id) = id {
                         if let Some(tx) = pending_reader.lock().await.remove(&id) {
                             let _ = tx.send(Err(
-                                "RESPONSE_TOO_LARGE: Chrome result exceeds 8 MiB; use a smaller capture"
+                                "RESPONSE_TOO_LARGE: Browser result exceeds 8 MiB; use a smaller capture"
                                     .into(),
                             ));
                         }
@@ -277,7 +290,7 @@ impl SidecarBackend {
                         if let Some(err) = msg.get("error") {
                             let _ = tx.send(Err(err["message"]
                                 .as_str()
-                                .unwrap_or("Chrome sidecar error")
+                                .unwrap_or("Browser sidecar error")
                                 .to_string()));
                         } else {
                             let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
@@ -285,15 +298,12 @@ impl SidecarBackend {
                     }
                 }
             }
-            // Fail any remaining waiters on EOF
             let mut map = pending_reader.lock().await;
             for (_, tx) in map.drain() {
-                let _ = tx.send(Err("Chrome MCP sidecar exited unexpectedly".into()));
+                let _ = tx.send(Err("Browser MCP sidecar exited unexpectedly".into()));
             }
         });
 
-        // Perform MCP handshake while STILL holding `guard` so concurrent callers
-        // cannot race before initialize completes, and failed handshakes do not cache a dead sidecar.
         let init_params = json!({
             "protocolVersion": "2025-06-18",
             "capabilities": {},
@@ -321,13 +331,15 @@ impl SidecarBackend {
         }
 
         let gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        info!("Chrome MCP sidecar started and initialized (generation={gen})");
+        info!(
+            "Browser MCP sidecar started and initialized (backend={}, generation={gen})",
+            self.cfg.backend.as_str()
+        );
 
         *guard = Some(RunningSidecar {
             child,
             stdin: Arc::clone(&stdin),
             pending: Arc::clone(&pending),
-            #[cfg(windows)]
             _job: job,
         });
 
@@ -367,10 +379,10 @@ impl SidecarBackend {
         match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(e))) => anyhow::bail!("{e}"),
-            Ok(Err(_)) => anyhow::bail!("Chrome sidecar channel dropped"),
+            Ok(Err(_)) => anyhow::bail!("Browser sidecar channel dropped"),
             Err(_) => {
                 pending.lock().await.remove(&id);
-                anyhow::bail!("Chrome MCP call timed out after {timeout_ms}ms");
+                anyhow::bail!("Browser MCP call timed out after {timeout_ms}ms");
             }
         }
     }
@@ -382,12 +394,11 @@ impl SidecarBackend {
             .await;
         if let Err(ref e) = res {
             let timed_out = e.to_string().contains("timed out");
-            // Recycle exited or wedged (timed-out) sidecar so subsequent calls get a clean process
             let mut guard = self.inner.lock().await;
             if let Some(ref mut r) = *guard {
                 if timed_out || r.child.try_wait().ok().flatten().is_some() {
                     if timed_out {
-                        warn!("Recycling wedged Chrome sidecar after RPC timeout");
+                        warn!("Recycling wedged browser sidecar after RPC timeout");
                         let _ = r.child.kill().await;
                     }
                     *guard = None;
@@ -405,10 +416,17 @@ impl SidecarBackend {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SessionRecord {
+    owner: String,
+    last_used_at: Instant,
+}
+
 struct BrokerState {
     cfg: ChromeBrokerConfig,
     backend: Arc<SidecarBackend>,
     audit: AuditLog,
+    sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
 }
 
 fn check_auth(headers: &HeaderMap, token: &Option<String>) -> bool {
@@ -428,10 +446,148 @@ fn check_auth(headers: &HeaderMap, token: &Option<String>) -> bool {
     constant_time_eq(got, expected)
 }
 
+fn normalize_owner(owner: &str) -> String {
+    let trimmed = owner.trim();
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Extracts `session_id` returned by `bsk_session(action="start")` from either
+/// `structuredContent` or JSON text inside `content[0].text`.
+fn extract_created_session_id(result: &Value) -> Option<String> {
+    if let Some(sid) = result
+        .pointer("/structuredContent/session_id")
+        .or_else(|| result.pointer("/structuredContent/sessionId"))
+        .or_else(|| result.get("session_id"))
+        .or_else(|| result.get("sessionId"))
+        .and_then(Value::as_str)
+    {
+        if !sid.trim().is_empty() {
+            return Some(sid.trim().to_string());
+        }
+    }
+    if let Some(arr) = result.get("content").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                    if let Some(sid) = parsed
+                        .get("session_id")
+                        .or_else(|| parsed.get("sessionId"))
+                        .and_then(Value::as_str)
+                    {
+                        if !sid.trim().is_empty() {
+                            return Some(sid.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Filters `bsk_session(action="list")` response so a caller only sees sessions it owns.
+fn filter_session_list_result(
+    mut result: Value,
+    owner: &str,
+    sessions: &HashMap<String, SessionRecord>,
+) -> Value {
+    let is_owned = |item: &Value| -> bool {
+        let Some(sid) = item
+            .get("session_id")
+            .or_else(|| item.get("sessionId"))
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return false;
+        };
+        sessions.get(sid).map(|r| r.owner == owner).unwrap_or(false)
+    };
+
+    if let Some(arr) = result
+        .pointer_mut("/structuredContent/sessions")
+        .and_then(Value::as_array_mut)
+    {
+        arr.retain(|item| is_owned(item));
+    }
+
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        for block in content.iter_mut() {
+            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
+                    let mut changed = false;
+                    if let Some(arr) = parsed.get_mut("sessions").and_then(Value::as_array_mut) {
+                        arr.retain(|item| is_owned(item));
+                        changed = true;
+                    } else if let Some(arr) = parsed.as_array_mut() {
+                        arr.retain(|item| is_owned(item));
+                        changed = true;
+                    }
+                    if changed {
+                        if let Ok(s) = serde_json::to_string(&parsed) {
+                            block["text"] = json!(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+fn summarize_browser_target(raw_name: &str, args: &Value) -> String {
+    if raw_name.starts_with("bsk_") {
+        let mut parts = Vec::new();
+        if let Some(act) = args.get("action").and_then(Value::as_str) {
+            if !act.trim().is_empty() {
+                parts.push(format!("action={}", act.trim()));
+            }
+        }
+        if let Some(sid) = args
+            .get("session_id")
+            .or_else(|| args.get("sessionId"))
+            .and_then(Value::as_str)
+        {
+            if !sid.trim().is_empty() {
+                parts.push(format!("session={}", sid.trim()));
+            }
+        }
+        if let Some(url) = args.get("url").and_then(Value::as_str) {
+            if !url.trim().is_empty() {
+                parts.push(format!("url={}", url.trim()));
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join(" ");
+        }
+    }
+    summarize_target(args)
+}
+
 async fn healthz(State(state): State<Arc<BrokerState>>) -> impl IntoResponse {
+    if state.cfg.backend == ChromeBackendKind::Bsk {
+        let probe = if let Some(ref sup) = state.cfg.bsk_daemon {
+            sup.probe().await
+        } else if let Some(ref bsk_cfg) = state.cfg.bsk {
+            probe_bsk_status(bsk_cfg, false).await
+        } else {
+            probe_bsk_status(&BskConfig::default(), false).await
+        };
+        return Json(json!({
+            "ok": true,
+            "service": "rpc-mcp-chrome-broker",
+            "backend": state.cfg.backend.as_str(),
+            "generation": state.backend.generation(),
+            "bsk": probe
+        }));
+    }
     Json(json!({
         "ok": true,
         "service": "rpc-mcp-chrome-broker",
+        "backend": state.cfg.backend.as_str(),
         "generation": state.backend.generation()
     }))
 }
@@ -486,9 +642,10 @@ async fn mcp_post(
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => match state.backend.rpc("tools/list", json!({})).await {
             Ok(mut res) => {
-                // In stateless shared-browser mode, strip select_page to enforce explicit pageId isolation
-                if let Some(arr) = res.get_mut("tools").and_then(Value::as_array_mut) {
-                    arr.retain(|t| t.get("name").and_then(Value::as_str) != Some("select_page"));
+                if state.cfg.backend == ChromeBackendKind::ChromeDevtools {
+                    if let Some(arr) = res.get_mut("tools").and_then(Value::as_array_mut) {
+                        arr.retain(|t| t.get("name").and_then(Value::as_str) != Some("select_page"));
+                    }
                 }
                 json!({ "jsonrpc": "2.0", "id": id, "result": res })
             }
@@ -500,7 +657,13 @@ async fn mcp_post(
         },
         "tools/call" => {
             let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
-            if params.get("name").and_then(Value::as_str) == Some("select_page") {
+            let raw_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+
+            if state.cfg.backend == ChromeBackendKind::ChromeDevtools && raw_name == "select_page" {
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -510,22 +673,40 @@ async fn mcp_post(
                     }
                 })
             } else {
-                let raw_name = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
                 let args = params
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+
+                // 1. Unified AllowedRoots file path validation (both chrome-devtools & bsk)
                 if let Some(ref roots) = state.cfg.allowed_roots {
-                    if let Some(fp) = args
-                        .get("filePath")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if let Err(e) = roots.validate(fp) {
+                    if let Err(e) = validate_browser_tool_paths_fs(&raw_name, &args, roots) {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "isError": true,
+                                    "content": [{ "type": "text", "text": e }]
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+
+                // 1b. Strict version skew enforcement (when configured for bsk backend)
+                if state.cfg.backend == ChromeBackendKind::Bsk
+                    && state
+                        .cfg
+                        .bsk
+                        .as_ref()
+                        .is_some_and(|b| b.strict_version_check)
+                {
+                    if let Some(ref sup) = state.cfg.bsk_daemon {
+                        let probe = sup.cached_probe().await;
+                        if probe.version_skew {
                             return (
                                 StatusCode::OK,
                                 Json(json!({
@@ -533,7 +714,10 @@ async fn mcp_post(
                                     "id": id,
                                     "result": {
                                         "isError": true,
-                                        "content": [{ "type": "text", "text": format!("chrome filePath rejected: {e}") }]
+                                        "content": [{
+                                            "type": "text",
+                                            "text": "BrowserSkill CLI / daemon and Chrome extension protocol mismatch (version_skew=true, strictVersionCheck enabled). Run `bsk update` and update the BrowserSkill extension."
+                                        }]
                                     }
                                 })),
                             )
@@ -541,15 +725,126 @@ async fn mcp_post(
                         }
                     }
                 }
+
                 let meta = AuditMeta::from_header_values(
                     headers.get("x-mcp-platform").and_then(|v| v.to_str().ok()),
                     headers.get("x-mcp-owner").and_then(|v| v.to_str().ok()),
                     headers.get("x-mcp-tool").and_then(|v| v.to_str().ok()),
                 );
+                let owner = normalize_owner(&meta.owner);
+
+                // 2. Multi-tenant bsk session ownership check
+                let bsk_action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let req_session_id = args
+                    .get("session_id")
+                    .or_else(|| args.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+
+                if state.cfg.backend == ChromeBackendKind::Bsk {
+                    // Prevent cross-tenant `bsk_session(action="stop", all=true)` or array bypass
+                    if raw_name == "bsk_session" && bsk_action == "stop" {
+                        let stop_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+                        let array_ids: Vec<String> = args
+                            .get("session_ids")
+                            .or_else(|| args.get("sessionIds"))
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if stop_all || (req_session_id.is_none() && array_ids.is_empty()) {
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "isError": true,
+                                        "content": [{ "type": "text", "text": "bsk_session(stop) requires an explicit session_id owned by current caller; stopping all sessions is disabled in shared multi-client mode." }]
+                                    }
+                                })),
+                            )
+                                .into_response();
+                        }
+                        if !array_ids.is_empty() {
+                            let guard = state.sessions.lock().await;
+                            for sid in &array_ids {
+                                match guard.get(sid) {
+                                    Some(rec) if rec.owner == owner => {}
+                                    _ => {
+                                        return (
+                                            StatusCode::OK,
+                                            Json(json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "isError": true,
+                                                    "content": [{ "type": "text", "text": format!("session_id '{sid}' does not belong to current caller") }]
+                                                }
+                                            })),
+                                        )
+                                            .into_response();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ref sid) = req_session_id {
+                        let mut guard = state.sessions.lock().await;
+                        match guard.get_mut(sid) {
+                            Some(rec) if rec.owner == owner => {
+                                rec.last_used_at = Instant::now();
+                            }
+                            Some(_) => {
+                                return (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "isError": true,
+                                            "content": [{ "type": "text", "text": format!("session_id '{sid}' does not belong to current caller") }]
+                                        }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            None => {
+                                return (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "isError": true,
+                                            "content": [{ "type": "text", "text": format!("session_id '{sid}' is unknown or not owned by current caller; start a session first") }]
+                                        }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                }
+
                 let tool_name = meta
                     .tool_override
-                    .unwrap_or_else(|| format!("chrome_{raw_name}"));
-                let target = summarize_target(&args);
+                    .unwrap_or_else(|| public_browser_tool_name(&raw_name));
+                let target = summarize_browser_target(&raw_name, &args);
                 let full = full_target(&args);
                 state.audit.record(
                     "tool_call",
@@ -563,16 +858,64 @@ async fn mcp_post(
                         "source": "local-chrome"
                     }),
                 );
+
                 match state.backend.rpc("tools/call", params).await {
-                    Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "isError": true,
-                            "content": [{ "type": "text", "text": e.to_string() }]
+                    Ok(res) => {
+                        let final_res = if state.cfg.backend == ChromeBackendKind::Bsk {
+                            let is_err = res
+                                .get("isError")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if !is_err && raw_name == "bsk_session" && bsk_action == "start" {
+                                if let Some(sid) = extract_created_session_id(&res) {
+                                    state.sessions.lock().await.insert(
+                                        sid,
+                                        SessionRecord {
+                                            owner: owner.clone(),
+                                            last_used_at: Instant::now(),
+                                        },
+                                    );
+                                }
+                                res
+                            } else if !is_err && raw_name == "bsk_session" && bsk_action == "stop" {
+                                if let Some(ref sid) = req_session_id {
+                                    state.sessions.lock().await.remove(sid);
+                                }
+                                res
+                            } else if raw_name == "bsk_session" && bsk_action == "list" {
+                                let guard = state.sessions.lock().await;
+                                filter_session_list_result(res, &owner, &guard)
+                            } else {
+                                res
+                            }
+                        } else {
+                            res
+                        };
+                        json!({ "jsonrpc": "2.0", "id": id, "result": final_res })
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if state.cfg.backend == ChromeBackendKind::Bsk && msg.contains("timed out")
+                        {
+                            if let Some(sid) = req_session_id {
+                                state.sessions.lock().await.remove(&sid);
+                                if let Some(ref sup) = state.cfg.bsk_daemon {
+                                    let sup = Arc::clone(sup);
+                                    tokio::spawn(async move {
+                                        sup.stop_session(&sid).await;
+                                    });
+                                }
+                            }
                         }
-                    }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": msg }]
+                            }
+                        })
+                    }
                 }
             }
         }
@@ -593,6 +936,7 @@ pub fn build_router(cfg: ChromeBrokerConfig) -> (Router, Arc<SidecarBackend>) {
         cfg,
         backend: Arc::clone(&backend),
         audit,
+        sessions: Arc::new(Mutex::new(HashMap::new())),
     });
     let router = Router::new()
         .route("/healthz", get(healthz))
@@ -603,11 +947,15 @@ pub fn build_router(cfg: ChromeBrokerConfig) -> (Router, Arc<SidecarBackend>) {
 
 pub async fn serve_chrome_broker(cfg: ChromeBrokerConfig) -> Result<()> {
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
+    let daemon = cfg.bsk_daemon.clone();
     let (app, backend) = build_router(cfg);
     let listener = TcpListener::bind(addr).await?;
     info!("READY rpc-mcp-chrome-broker listening on http://{addr}");
     let res = axum::serve(listener, app).await;
     backend.shutdown().await;
+    if let Some(sup) = daemon {
+        sup.shutdown().await;
+    }
     res?;
     Ok(())
 }
@@ -627,5 +975,36 @@ mod tests {
             "x".repeat(10_000)
         );
         assert_eq!(extract_jsonrpc_id_fast(&big), Some(98765));
+    }
+
+    #[test]
+    fn extracts_session_id_and_filters_list() {
+        let res = json!({
+            "content": [{ "type": "text", "text": "{\"session_id\":\"s1\",\"status\":\"ok\"}" }]
+        });
+        assert_eq!(extract_created_session_id(&res).as_deref(), Some("s1"));
+
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            "s1".to_string(),
+            SessionRecord {
+                owner: "alice".to_string(),
+                last_used_at: Instant::now(),
+            },
+        );
+        sessions.insert(
+            "s2".to_string(),
+            SessionRecord {
+                owner: "bob".to_string(),
+                last_used_at: Instant::now(),
+            },
+        );
+        let list_res = json!({
+            "content": [{ "type": "text", "text": "{\"sessions\":[{\"session_id\":\"s1\"},{\"session_id\":\"s2\"}]}" }]
+        });
+        let filtered = filter_session_list_result(list_res, "alice", &sessions);
+        let txt = filtered["content"][0]["text"].as_str().unwrap();
+        assert!(txt.contains("s1"));
+        assert!(!txt.contains("s2"));
     }
 }

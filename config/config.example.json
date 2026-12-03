@@ -6,11 +6,19 @@
     "mode": "readwrite",
     "enableCommands": true,
     "enableChrome": true,
+    "chromeBackend": "chromeDevtools",
     "enableContextTools": false,
     "localPort": 18787,
     "secret": "GENERATE_ON_FIRST_RUN",
     "oauthSigningKey": "GENERATE_ON_FIRST_RUN",
     "approvalKey": "GENERATE_ON_FIRST_RUN"
+  },
+  "bsk": {
+    "bin": "bsk",
+    "home": "",
+    "daemonIdleSecs": 600,
+    "sessionIdleSecs": 300,
+    "strictVersionCheck": false
   },
   "guardsAndHooks": {
     "enableDeleteGuard": true,

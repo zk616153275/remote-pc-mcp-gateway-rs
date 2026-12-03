@@ -12,9 +12,11 @@ use rpc_mcp_bridge::{
     RunningTunnel, SshTunnelOptions, SshTunnelState,
 };
 use rpc_mcp_chrome_broker::{
-    build_router as build_chrome_router, ChromeBrokerConfig, SidecarBackend,
+    build_router as build_chrome_router, probe_bsk_status, BskDaemonSupervisor, BskProbeResult,
+    ChromeBrokerConfig, SidecarBackend,
 };
-use rpc_mcp_core::config::{AppConfig, RetentionConfig};
+use rpc_mcp_core::browser_policy::resolve_bsk_bin;
+use rpc_mcp_core::config::{AppConfig, BskConfig, ChromeBackendKind, RetentionConfig};
 use rpc_mcp_core::instance_lock::InstanceLock;
 use rpc_mcp_core::path_guard::AllowedRoots;
 use rpc_mcp_core::retention::{
@@ -295,6 +297,7 @@ struct RunningStack {
     tunnel: Option<RunningTunnel>,
     ssh_tunnel: Option<RunningSshTunnel>,
     chrome_backend: Option<Arc<SidecarBackend>>,
+    bsk_daemon: Option<Arc<BskDaemonSupervisor>>,
     connection_mode: String,
     tunnel_detail: String,
     public_origin: String,
@@ -369,6 +372,9 @@ impl GuiState {
             if let Some(ref backend) = s.chrome_backend {
                 backend.shutdown().await;
             }
+            if let Some(ref sup) = s.bsk_daemon {
+                sup.shutdown().await;
+            }
             if let Some(ref mut t) = s.tunnel {
                 let _ = t.child.kill().await;
             }
@@ -404,6 +410,7 @@ struct EnvCheck {
     cloudflared_ok: bool,
     ssh_ok: bool,
     node_ok: bool,
+    bsk_ok: bool,
 }
 
 #[derive(Serialize)]
@@ -639,12 +646,14 @@ fn cmd_exists(exe: &str) -> bool {
 }
 
 fn check_env() -> EnvCheck {
+    let bsk_bin = resolve_bsk_bin("bsk");
     EnvCheck {
         pwsh_ok: cmd_exists(&resolve_pwsh()) || cmd_exists("pwsh.exe"),
         cloudflared_ok: find_cloudflared().is_some() || cmd_exists("cloudflared.exe"),
         ssh_ok: std::path::Path::new(r"C:\Windows\System32\OpenSSH\ssh.exe").exists()
             || cmd_exists("ssh.exe"),
         node_ok: cmd_exists("node.exe"),
+        bsk_ok: cmd_exists(&bsk_bin),
     }
 }
 
@@ -997,6 +1006,27 @@ async fn refresh_env(state: tauri::State<'_, Arc<GuiState>>) -> Result<EnvCheck,
 }
 
 #[tauri::command]
+async fn check_bsk_connectivity(
+    bsk_cfg: Option<BskConfig>,
+    state: tauri::State<'_, Arc<GuiState>>,
+) -> Result<BskProbeResult, String> {
+    let sup = {
+        let guard = state.stack.lock().await;
+        guard.as_ref().and_then(|s| s.bsk_daemon.clone())
+    };
+    if let Some(daemon) = sup {
+        return Ok(daemon.probe().await);
+    }
+    let cfg = match bsk_cfg {
+        Some(c) => c,
+        None => AppConfig::load(&config_path())
+            .map(|c| c.bsk)
+            .unwrap_or_default(),
+    };
+    Ok(probe_bsk_status(&cfg, false).await)
+}
+
+#[tauri::command]
 async fn download_cloudflared(state: tauri::State<'_, Arc<GuiState>>) -> Result<String, String> {
     const CF_URL: &str =
         "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe";
@@ -1321,12 +1351,16 @@ async fn start_services_inner(cfg: AppConfig, state: &Arc<GuiState>) -> Result<(
     async fn abort_partial(
         handles: Vec<JoinHandle<()>>,
         chrome_backend: Option<Arc<SidecarBackend>>,
+        bsk_daemon: Option<Arc<BskDaemonSupervisor>>,
     ) {
         for h in handles {
             h.abort();
         }
         if let Some(b) = chrome_backend {
             b.shutdown().await;
+        }
+        if let Some(d) = bsk_daemon {
+            d.shutdown().await;
         }
     }
 
@@ -1360,7 +1394,7 @@ async fn start_services_inner(cfg: AppConfig, state: &Arc<GuiState>) -> Result<(
     let wb_listener = match TcpListener::bind(("127.0.0.1", cfg.local_ports.workbench)).await {
         Ok(l) => l,
         Err(e) => {
-            abort_partial(handles, None).await;
+            abort_partial(handles, None, None).await;
             return Err(format!(
                 "Workbench 端口 {} 绑定失败: {e}",
                 cfg.local_ports.workbench
@@ -1374,7 +1408,7 @@ async fn start_services_inner(cfg: AppConfig, state: &Arc<GuiState>) -> Result<(
     ) {
         Ok(eng) => Arc::new(eng),
         Err(e) => {
-            abort_partial(handles, None).await;
+            abort_partial(handles, None, None).await;
             return Err(e.to_string());
         }
     };
@@ -1432,6 +1466,7 @@ async fn start_services_inner(cfg: AppConfig, state: &Arc<GuiState>) -> Result<(
     // 3. Optional Chrome Broker (uses shared chromeToken when configured; avoids ephemeral 401 in VPS mode)
     let mut chrome_ok = false;
     let mut chrome_backend = None;
+    let mut bsk_daemon: Option<Arc<BskDaemonSupervisor>> = None;
     let vps_mode = is_vps_mode(&normalized_mode);
     let chrome_token = if !cfg.tokens.chrome_token.trim().is_empty() {
         cfg.tokens.chrome_token.clone()
@@ -1443,10 +1478,65 @@ async fn start_services_inner(cfg: AppConfig, state: &Arc<GuiState>) -> Result<(
     if cfg.gateway.enable_chrome {
         match TcpListener::bind(("127.0.0.1", cfg.local_ports.chrome_mcp)).await {
             Ok(ch_listener) => {
-                let mut ch_cfg = ChromeBrokerConfig::default_npx(
-                    cfg.local_ports.chrome_mcp,
-                    cfg.local_ports.chrome_cdp,
-                );
+                let mut ch_cfg = match cfg.gateway.chrome_backend {
+                    ChromeBackendKind::Bsk => {
+                        let mut c =
+                            ChromeBrokerConfig::default_bsk(cfg.local_ports.chrome_mcp, &cfg.bsk);
+                        match BskDaemonSupervisor::start(&cfg.bsk).await {
+                            Ok(sup) => {
+                                let probe = sup.probe().await;
+                                if probe.ready {
+                                    state
+                                        .push_log(
+                                            "ok",
+                                            "BSK",
+                                            format!(
+                                                "BrowserSkill 已连通 (CLI={}, 扩展={})",
+                                                probe.cli_version.as_deref().unwrap_or("ok"),
+                                                probe
+                                                    .extension_version
+                                                    .as_deref()
+                                                    .unwrap_or("connected")
+                                            ),
+                                        )
+                                        .await;
+                                } else {
+                                    state
+                                        .push_log(
+                                            "warn",
+                                            "BSK",
+                                            format!(
+                                                "BrowserSkill 状态异常: {} {}",
+                                                probe
+                                                    .error
+                                                    .as_deref()
+                                                    .unwrap_or("未检测到扩展连接"),
+                                                probe.hint.as_deref().unwrap_or("")
+                                            ),
+                                        )
+                                        .await;
+                                }
+                                let sup = Arc::new(sup);
+                                c.bsk_daemon = Some(Arc::clone(&sup));
+                                bsk_daemon = Some(sup);
+                            }
+                            Err(e) => {
+                                state
+                                    .push_log(
+                                        "warn",
+                                        "BSK",
+                                        format!("受管 bsk daemon 启动失败: {e}"),
+                                    )
+                                    .await;
+                            }
+                        }
+                        c
+                    }
+                    ChromeBackendKind::ChromeDevtools => ChromeBrokerConfig::default_npx(
+                        cfg.local_ports.chrome_mcp,
+                        cfg.local_ports.chrome_cdp,
+                    ),
+                };
                 ch_cfg.bearer_token = if chrome_token.is_empty() {
                     None
                 } else {
@@ -1460,16 +1550,17 @@ async fn start_services_inner(cfg: AppConfig, state: &Arc<GuiState>) -> Result<(
                 }));
                 chrome_backend = Some(backend);
                 chrome_ok = true;
-                state
-                    .push_log(
-                        "ok",
-                        "CHROME",
-                        format!(
-                            "Sidecar Broker 已就绪 (:{}, Bearer 鉴权 · 按需对接 CDP :{})",
-                            cfg.local_ports.chrome_mcp, cfg.local_ports.chrome_cdp
-                        ),
-                    )
-                    .await;
+                let detail = match cfg.gateway.chrome_backend {
+                    ChromeBackendKind::Bsk => format!(
+                        "BrowserSkill Broker 已就绪 (:{}, 后端=bsk · BSK_AUTO_START=0)",
+                        cfg.local_ports.chrome_mcp
+                    ),
+                    ChromeBackendKind::ChromeDevtools => format!(
+                        "Sidecar Broker 已就绪 (:{}, Bearer 鉴权 · 按需对接 CDP :{})",
+                        cfg.local_ports.chrome_mcp, cfg.local_ports.chrome_cdp
+                    ),
+                };
+                state.push_log("ok", "CHROME", detail).await;
             }
             Err(e) => {
                 state
@@ -1532,7 +1623,7 @@ async fn start_services_inner(cfg: AppConfig, state: &Arc<GuiState>) -> Result<(
         let gw_listener = match TcpListener::bind(("127.0.0.1", cfg.gateway.local_port)).await {
             Ok(l) => l,
             Err(e) => {
-                abort_partial(handles, chrome_backend).await;
+                abort_partial(handles, chrome_backend, bsk_daemon).await;
                 return Err(format!(
                     "Gateway 端口 {} 绑定失败: {e}",
                     cfg.gateway.local_port
@@ -1711,6 +1802,7 @@ async fn start_services_inner(cfg: AppConfig, state: &Arc<GuiState>) -> Result<(
         tunnel,
         ssh_tunnel,
         chrome_backend,
+        bsk_daemon,
         connection_mode: normalized_mode,
         tunnel_detail,
         public_origin,
@@ -1976,6 +2068,7 @@ fn main() {
             open_app_dir,
             regenerate_approval_key,
             refresh_env,
+            check_bsk_connectivity,
             download_cloudflared,
             get_status,
             start_services,

@@ -31,7 +31,7 @@ remote-pc-mcp-gateway-rs/
 │   ├── workbench/                  # Command execution workbench with Win32 Job Object runner
 │   ├── gateway/                    # Streamable HTTP MCP gateway, OAuth 2.1/PKCE/DCR & lanes
 │   ├── bridge/                     # Tunnel supervisor (Cloudflare Fake-IP bypass & SSH -R)
-│   └── chrome-broker/              # Chrome DevTools MCP broker with session isolation
+│   └── chrome-broker/              # Pluggable Browser MCP broker (chrome-devtools-mcp & BrowserSkill bsk)
 ├── apps/
 │   └── gui/                        # Tauri v2 native desktop console & system tray
 ├── bins/
@@ -114,11 +114,13 @@ remote-pc-mcp-gateway-rs/
   - Managed child process bound to Job Object to eliminate zombie connections.
   - Supervisor with auto-reconnect backoff (1s to 30s) and state broadcast.
 
-### 4.5 Chrome Broker (`crates/chrome-broker`)
+### 4.5 Browser Broker (`crates/chrome-broker`)
 
-- Manages upstream `chrome-devtools-mcp` sidecar on demand.
-- Governed by Win32 Job Object to guarantee process tree cleanup.
-- Session-level page namespace isolation and navigation safety timeouts.
+- Pluggable stdio → Streamable HTTP browser MCP broker supporting two backends via `gateway.chromeBackend`:
+  - `chromeDevtools` (default): supervises `chrome-devtools-mcp@latest` on demand with `select_page` stripped and explicit `pageId` isolation.
+  - `bsk` (BrowserSkill 0.6.0+): supervises `bsk daemon start --foreground` (`BskDaemonSupervisor`) and `bsk mcp` (`BSK_AUTO_START=0`) with `owner → session_id` multi-tenant isolation, timeout session cleanup, and protocol version skew detection.
+- Governed by Win32 Job Object (`ChildJobGuard`) to guarantee zero orphaned processes.
+- Unified `AllowedRoots` file read/write validation via `crates/core/src/browser_policy.rs` across both Gateway and Broker.
 
 ---
 

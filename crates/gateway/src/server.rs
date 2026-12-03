@@ -11,6 +11,10 @@ use axum::routing::{get, options, post};
 use axum::{Json, Router};
 use reqwest::Client;
 use rpc_mcp_core::audit::{full_target, summarize_target};
+use rpc_mcp_core::browser_policy::{
+    check_gemini_screenshot_path, gemini_screenshot_description_suffix, public_browser_tool_name,
+    upstream_browser_tool_name, validate_browser_tool_paths_lexical,
+};
 use rpc_mcp_core::git_policy::validate_readonly_git_args;
 use rpc_mcp_core::path_guard::validate_workspace_path_lexical;
 use serde_json::{json, Value};
@@ -415,16 +419,16 @@ impl GatewayState {
                                 continue;
                             }
                             let mut tool = item.clone();
-                            let ns_name = format!("chrome_{raw_name}");
+                            let ns_name = public_browser_tool_name(raw_name);
                             tool["name"] = json!(ns_name);
-                            if platform == Platform::Google && ns_name == "chrome_take_screenshot" {
-                                let desc = tool
-                                    .get("description")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                tool["description"] = json!(format!(
-                                    "{desc} In Google Gemini Web, inline image blocks are stripped to {{}}; always pass an explicit absolute filePath inside an allowed directory."
-                                ));
+                            if platform == Platform::Google {
+                                if let Some(suffix) = gemini_screenshot_description_suffix(&ns_name) {
+                                    let desc = tool
+                                        .get("description")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    tool["description"] = json!(format!("{desc}{suffix}"));
+                                }
                             }
                             all.push(tool);
                         }
@@ -660,7 +664,7 @@ impl GatewayState {
             };
         }
 
-        if let Some(chrome_tool) = name.strip_prefix("chrome_") {
+        if let Some(chrome_tool) = upstream_browser_tool_name(name) {
             if !self.cfg.enable_chrome {
                 return json!({ "isError": true, "content": [{ "type": "text", "text": "Chrome MCP is disabled" }] });
             }
@@ -669,31 +673,20 @@ impl GatewayState {
             } else {
                 self.cfg.allowed_roots.clone()
             };
-            if let Some(fp) = args
-                .get("filePath")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            if let Err(e) = validate_browser_tool_paths_lexical(chrome_tool, &args, &roots_for_check)
             {
-                if let Err(e) = validate_workspace_path_lexical(fp, &roots_for_check) {
-                    return json!({
-                        "isError": true,
-                        "content": [{ "type": "text", "text": format!("chrome filePath rejected: {e}") }]
-                    });
-                }
+                return json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": e }]
+                });
             }
-            if platform == Platform::Google && chrome_tool == "take_screenshot" {
-                let has_path = args
-                    .get("filePath")
-                    .and_then(Value::as_str)
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
-                if !has_path {
+            if platform == Platform::Google {
+                if let Some(err_msg) = check_gemini_screenshot_path(chrome_tool, &args) {
                     return json!({
                         "isError": true,
                         "content": [{
                             "type": "text",
-                            "text": "Google Gemini Web strips inline MCP image blocks to {}. Pass an explicit absolute filePath inside an allowed directory."
+                            "text": err_msg
                         }]
                     });
                 }

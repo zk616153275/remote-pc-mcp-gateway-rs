@@ -12,6 +12,7 @@ pub struct AppConfig {
     pub language: String,
     pub connection_mode: String,
     pub gateway: GatewayConfig,
+    pub bsk: BskConfig,
     pub guards_and_hooks: GuardsAndHooksConfig,
     pub cloudflare: CloudflareConfig,
     pub vps: VpsConfig,
@@ -73,12 +74,52 @@ impl Default for VpsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ChromeBackendKind {
+    #[default]
+    ChromeDevtools,
+    Bsk,
+}
+
+impl ChromeBackendKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ChromeDevtools => "chromeDevtools",
+            Self::Bsk => "bsk",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BskConfig {
+    pub bin: String,
+    pub home: String,
+    pub daemon_idle_secs: u64,
+    pub session_idle_secs: u64,
+    pub strict_version_check: bool,
+}
+
+impl Default for BskConfig {
+    fn default() -> Self {
+        Self {
+            bin: "bsk".to_string(),
+            home: String::new(),
+            daemon_idle_secs: 600,
+            session_idle_secs: 300,
+            strict_version_check: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GatewayConfig {
     pub mode: String,
     pub enable_commands: bool,
     pub enable_chrome: bool,
+    pub chrome_backend: ChromeBackendKind,
     pub enable_context_tools: bool,
     pub local_port: u16,
     pub secret: String,
@@ -92,6 +133,7 @@ impl Default for GatewayConfig {
             mode: "readwrite".to_string(),
             enable_commands: true,
             enable_chrome: true,
+            chrome_backend: ChromeBackendKind::ChromeDevtools,
             enable_context_tools: false,
             local_port: 18787,
             secret: String::new(),

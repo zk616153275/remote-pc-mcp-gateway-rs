@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod browser_policy;
 pub mod config;
 pub mod delete_guard;
 pub mod git_policy;

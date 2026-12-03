@@ -704,7 +704,110 @@ function applyEnvUi(env) {
   $("env-cf").classList.toggle("ok", env.cloudflaredOk);
   $("env-ssh").classList.toggle("ok", env.sshOk);
   $("env-node").classList.toggle("ok", env.nodeOk);
+  if ($("env-bsk")) {
+    const bskReady = lastBskProbe ? Boolean(lastBskProbe.ready) : Boolean(env.bskOk);
+    $("env-bsk").classList.toggle("ok", bskReady);
+  }
   updateCfMissingBanner();
+}
+
+let lastBskProbe = null;
+let bskAutoCheckTimer = null;
+
+function updateBskPanelVisibility() {
+  const panel = $("bsk-status-panel");
+  const sel = $("cfg-chrome-backend");
+  if (!panel || !sel) return;
+  const isBsk = sel.value === "bsk";
+  panel.classList.toggle("hidden", !isBsk);
+}
+
+function renderBskProbe(probe) {
+  lastBskProbe = probe;
+  const titleEl = $("bsk-status-title");
+  const metaEl = $("bsk-status-meta");
+  const hintEl = $("bsk-status-hint");
+  if ($("env-bsk")) {
+    $("env-bsk").classList.toggle("ok", Boolean(probe?.ready));
+  }
+  if (!titleEl || !metaEl || !hintEl) return;
+
+  if (!probe) {
+    titleEl.textContent = isZh ? "BrowserSkill 扩展连通性：未检测" : "BrowserSkill Extension: Not checked";
+    hintEl.classList.add("hidden");
+    return;
+  }
+
+  const cliTxt = probe.installed ? (probe.cliVersion || "installed") : (isZh ? "未安装" : "Missing");
+  const daemonTxt = probe.daemonRunning ? (isZh ? "运行中" : "Running") : (isZh ? "未运行" : "Stopped");
+  const extTxt = probe.extensionConnected
+    ? (probe.extensionVersion ? `v${probe.extensionVersion}` : (isZh ? "已连接" : "Connected"))
+    : (isZh ? "未连接" : "Disconnected");
+
+  metaEl.textContent = isZh
+    ? `CLI：${cliTxt} · Daemon：${daemonTxt} · Chrome 扩展：${extTxt}`
+    : `CLI: ${cliTxt} · Daemon: ${daemonTxt} · Chrome Extension: ${extTxt}`;
+
+  if (probe.ready) {
+    titleEl.textContent = isZh
+      ? "✅ BrowserSkill 扩展已连通（可直接控制真实浏览器）"
+      : "✅ BrowserSkill Extension Connected";
+    hintEl.classList.add("hidden");
+  } else {
+    titleEl.textContent = probe.versionSkew
+      ? (isZh ? "⚠️ BrowserSkill 协议版本不匹配" : "⚠️ BrowserSkill Protocol Version Mismatch")
+      : (isZh ? "⚠️ BrowserSkill 未就绪（需安装或连接 Chrome 扩展）" : "⚠️ BrowserSkill Not Ready (Chrome Extension Required)");
+    const lines = [];
+    if (probe.error) lines.push(probe.error);
+    if (probe.hint) lines.push(probe.hint);
+    if (!probe.extensionConnected) {
+      lines.push(
+        isZh
+          ? "提示：请在 Chrome / Edge 安装并启用「BrowserSkill」扩展（见 github.com/Tencent/BrowserSkill），确保 CLI 与扩展同为 0.6.0+ 后点击「立即检测连通性」。"
+          : "Tip: Install and enable the BrowserSkill Chrome/Edge extension (github.com/Tencent/BrowserSkill), align CLI/extension to 0.6.0+, then click Check Connectivity."
+      );
+    }
+    hintEl.textContent = lines.join(" | ");
+    hintEl.classList.remove("hidden");
+  }
+}
+
+async function checkBskConnectivity(manual = false) {
+  if (!invoke) return;
+  const btn = $("btn-check-bsk");
+  if (btn && manual) {
+    btn.disabled = true;
+    btn.textContent = isZh ? "检测中…" : "Checking…";
+  }
+  try {
+    const probe = await invoke("check_bsk_connectivity", {
+      bskCfg: currentConfig?.bsk || null,
+    });
+    renderBskProbe(probe);
+    if (manual) {
+      if (probe.ready) {
+        toast(isZh ? "BrowserSkill 扩展连通正常" : "BrowserSkill extension is connected");
+      } else {
+        toast(probe.error || (isZh ? "未检测到 BrowserSkill 扩展连接" : "BrowserSkill extension not connected"));
+      }
+    }
+  } catch (e) {
+    if (manual) showAlert(String(e));
+  } finally {
+    if (btn && manual) {
+      btn.disabled = false;
+      btn.textContent = isZh ? "立即检测连通性" : "Check Connectivity";
+    }
+  }
+}
+
+function startBskAutoCheckLoop() {
+  if (bskAutoCheckTimer) clearInterval(bskAutoCheckTimer);
+  bskAutoCheckTimer = setInterval(() => {
+    if ($("cfg-chrome-backend")?.value === "bsk") {
+      checkBskConnectivity(false);
+    }
+  }, 30000);
 }
 
 async function runRecheckEnv() {
@@ -713,7 +816,17 @@ async function runRecheckEnv() {
     const env = await invoke("refresh_env");
     applyEnvUi(env);
     const modal = $("dep-modal");
-    const depOkMap = { cf: env.cloudflaredOk, pwsh: env.pwshOk, node: env.nodeOk, ssh: env.sshOk };
+    const depOkMap = {
+      cf: env.cloudflaredOk,
+      pwsh: env.pwshOk,
+      node: env.nodeOk,
+      ssh: env.sshOk,
+      bsk: lastBskProbe ? Boolean(lastBskProbe.ready) : Boolean(env.bskOk),
+    };
+    if ($("cfg-chrome-backend")?.value === "bsk" || activeDepModalKey === "bsk") {
+      await checkBskConnectivity(false);
+      depOkMap.bsk = Boolean(lastBskProbe?.ready);
+    }
     if (modal && !modal.classList.contains("hidden") && activeDepModalKey && depOkMap[activeDepModalKey]) {
       modal.classList.add("hidden");
       activeDepModalKey = "";
@@ -788,6 +901,15 @@ function openDepModal(dep) {
       zhDesc: "自建 Linux VPS 模式需要 Windows OpenSSH 客户端（ssh.exe）。可在管理员终端执行以下命令启用：",
       enDesc: "Required for self-hosted Linux VPS SSH -R mode. Enable in an elevated terminal:",
       cmd: "Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0",
+      canAutoDownload: false,
+    },
+    bsk: {
+      ok: lastBskProbe ? Boolean(lastBskProbe.ready) : false,
+      zhTitle: "BrowserSkill (bsk) 与 Chrome 浏览器扩展",
+      enTitle: "BrowserSkill (bsk) & Chrome Extension",
+      zhDesc: "使用 BrowserSkill 浏览器后端需要两步：1) 本机安装 bsk CLI（>= 0.6.0，支持协议 2.0）；2) 在 Chrome / Edge 安装并启用 BrowserSkill 扩展（github.com/Tencent/BrowserSkill）。安装或升级完成后点击下方「重新检测」验证连通性：",
+      enDesc: "BrowserSkill backend requires: 1) bsk CLI (>= 0.6.0, protocol 2.0) and 2) the BrowserSkill Chrome/Edge extension (github.com/Tencent/BrowserSkill). After installing or updating, click Re-check:",
+      cmd: "bsk update && bsk status --json",
       canAutoDownload: false,
     },
   };
@@ -1452,6 +1574,10 @@ function applyConfigToUi(cfg) {
   $("chk-delete-guard").checked = cfg.guardsAndHooks?.enableDeleteGuard !== false;
   $("chk-commands").checked = cfg.gateway?.enableCommands !== false;
   $("chk-chrome").checked = Boolean(cfg.gateway?.enableChrome);
+  if ($("cfg-chrome-backend")) {
+    $("cfg-chrome-backend").value = cfg.gateway?.chromeBackend || "chromeDevtools";
+    updateBskPanelVisibility();
+  }
   $("inp-approval-key").value = cfg.gateway?.approvalKey || "";
 
   // Retention & storage settings
@@ -1522,6 +1648,7 @@ function collectConfigFromUi() {
       localPort: Number($("cfg-gw-port").value) || 18787,
       enableCommands: $("chk-commands").checked,
       enableChrome: $("chk-chrome").checked,
+      chromeBackend: $("cfg-chrome-backend")?.value || "chromeDevtools",
     },
     guardsAndHooks: {
       ...currentConfig.guardsAndHooks,
@@ -2007,6 +2134,15 @@ $("btn-dl-cf").addEventListener("click", runDownloadCloudflared);
 $("btn-dep-dl-cf").addEventListener("click", runDownloadCloudflared);
 $("btn-recheck-env").addEventListener("click", runRecheckEnv);
 $("btn-dep-recheck").addEventListener("click", runRecheckEnv);
+$("cfg-chrome-backend")?.addEventListener("change", () => {
+  setDirty(true);
+  updateBskPanelVisibility();
+  if ($("cfg-chrome-backend").value === "bsk") {
+    checkBskConnectivity(false);
+  }
+});
+$("btn-check-bsk")?.addEventListener("click", () => checkBskConnectivity(true));
+$("btn-bsk-install-guide")?.addEventListener("click", () => openDepModal("bsk"));
 $("btn-copy-cf-cmd").addEventListener("click", async () => {
   await navigator.clipboard.writeText("winget install --id Cloudflare.cloudflared -e");
   toast(t("toastCopied"));
@@ -2188,6 +2324,10 @@ async function init() {
     applyConfigToUi(cfg);
     await refreshLive();
     restartPollTimer(pollIntervalMs);
+    if (cfg?.gateway?.chromeBackend === "bsk") {
+      checkBskConnectivity(false);
+    }
+    startBskAutoCheckLoop();
   } catch (e) {
     showAlert(String(e));
   }
