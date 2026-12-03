@@ -45,7 +45,10 @@ pub fn resolve_bsk_bin(configured: &str) -> String {
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         let candidate = if cfg!(windows) {
-            PathBuf::from(&home).join(".local").join("bin").join("bsk.exe")
+            PathBuf::from(&home)
+                .join(".local")
+                .join("bin")
+                .join("bsk.exe")
         } else {
             PathBuf::from(&home).join(".local").join("bin").join("bsk")
         };
@@ -474,20 +477,15 @@ mod tests {
 
     #[test]
     fn checks_gemini_screenshot_out_path() {
-        assert!(check_gemini_screenshot_path(
-            "bsk_inspect",
-            &json!({ "action": "screenshot" })
-        )
-        .is_some());
+        assert!(
+            check_gemini_screenshot_path("bsk_inspect", &json!({ "action": "screenshot" }))
+                .is_some()
+        );
         assert!(check_gemini_screenshot_path(
             "bsk_inspect",
             &json!({ "action": "screenshot", "out": r"D:\trading-AI\a.png" })
         )
         .is_none());
-        assert!(check_gemini_screenshot_path(
-            "bsk_inspect",
-            &json!({ "action": "dom" })
-        )
-        .is_none());
+        assert!(check_gemini_screenshot_path("bsk_inspect", &json!({ "action": "dom" })).is_none());
     }
 }

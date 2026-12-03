@@ -183,14 +183,14 @@ pub async fn probe_bsk_status(cfg: &BskConfig, managed: bool) -> BskProbeResult 
                 let daemon_obj = v.get("daemon").unwrap_or(&v);
                 res.daemon_version =
                     extract_str(daemon_obj, &["version", "daemon_version", "daemonVersion"])
-                        .or_else(|| extract_str(&v, &["daemon_version", "daemonVersion", "version"]));
+                        .or_else(|| {
+                            extract_str(&v, &["daemon_version", "daemonVersion", "version"])
+                        });
                 res.protocol_version = extract_str(
                     daemon_obj,
                     &["protocol_version", "protocolVersion", "protocol"],
                 )
-                .or_else(|| {
-                    extract_str(&v, &["protocol_version", "protocolVersion", "protocol"])
-                });
+                .or_else(|| extract_str(&v, &["protocol_version", "protocolVersion", "protocol"]));
 
                 res.version_skew = v
                     .get("version_skew")
@@ -209,10 +209,7 @@ pub async fn probe_bsk_status(cfg: &BskConfig, managed: bool) -> BskProbeResult 
                 if let Some(arr) = browsers {
                     res.browser_count = arr.len();
                     for b in arr {
-                        let connected = b
-                            .get("connected")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
+                        let connected = b.get("connected").and_then(Value::as_bool).unwrap_or(true);
                         if connected {
                             res.extension_connected = true;
                             if res.extension_version.is_none() {
@@ -268,7 +265,9 @@ pub async fn probe_bsk_status(cfg: &BskConfig, managed: bool) -> BskProbeResult 
                     );
                     res.hint = Some("请运行 `bsk update` 升级 CLI，并确保浏览器中的 BrowserSkill 扩展为最新版本。".to_string());
                 } else if !res.extension_connected {
-                    res.error = Some("bsk daemon 已运行，但未检测到已连接的 BrowserSkill 浏览器扩展".to_string());
+                    res.error = Some(
+                        "bsk daemon 已运行，但未检测到已连接的 BrowserSkill 浏览器扩展".to_string(),
+                    );
                     res.hint = Some(
                         "请在 Chrome / Edge 中安装并启用 BrowserSkill 扩展，然后点击“重新检测”。"
                             .to_string(),
@@ -341,7 +340,7 @@ impl BskDaemonSupervisor {
         #[cfg(windows)]
         let job = child
             .raw_handle()
-            .and_then(|h| ChildJobGuard::attach_raw_handle(h as *mut std::ffi::c_void));
+            .and_then(ChildJobGuard::attach_raw_handle);
         #[cfg(not(windows))]
         let job = ChildJobGuard::attach_raw_handle(std::ptr::null_mut());
 
@@ -376,7 +375,9 @@ impl BskDaemonSupervisor {
                 if st.version_skew {
                     warn!("bsk version_skew detected: {:?}", st.error);
                 } else if !st.extension_connected {
-                    warn!("bsk daemon started, waiting for BrowserSkill browser extension connection");
+                    warn!(
+                        "bsk daemon started, waiting for BrowserSkill browser extension connection"
+                    );
                 }
                 return Ok(sup);
             }
@@ -427,8 +428,8 @@ impl BskDaemonSupervisor {
         let managed = self.inner.lock().await.take();
         if let Some(mut md) = managed {
             info!("Shutting down managed bsk daemon and active sessions");
-            let _ = run_bsk_capture(&self.bin, &self.cfg, &["session", "stop", "--all"], 5_000)
-                .await;
+            let _ =
+                run_bsk_capture(&self.bin, &self.cfg, &["session", "stop", "--all"], 5_000).await;
             let _ = run_bsk_capture(&self.bin, &self.cfg, &["daemon", "stop"], 3_000).await;
             let _ = md.child.kill().await;
             drop(md._job);

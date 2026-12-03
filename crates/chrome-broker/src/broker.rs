@@ -229,7 +229,7 @@ impl SidecarBackend {
         #[cfg(windows)]
         let job = child
             .raw_handle()
-            .and_then(|h| ChildJobGuard::attach_raw_handle(h as *mut std::ffi::c_void));
+            .and_then(ChildJobGuard::attach_raw_handle);
         #[cfg(not(windows))]
         let job = ChildJobGuard::attach_raw_handle(std::ptr::null_mut());
 
@@ -645,7 +645,9 @@ async fn mcp_post(
             Ok(mut res) => {
                 if state.cfg.backend == ChromeBackendKind::ChromeDevtools {
                     if let Some(arr) = res.get_mut("tools").and_then(Value::as_array_mut) {
-                        arr.retain(|t| t.get("name").and_then(Value::as_str) != Some("select_page"));
+                        arr.retain(|t| {
+                            t.get("name").and_then(Value::as_str) != Some("select_page")
+                        });
                     }
                 }
                 json!({ "jsonrpc": "2.0", "id": id, "result": res })
@@ -753,9 +755,8 @@ async fn mcp_post(
                 let mut params = params;
                 if state.cfg.backend == ChromeBackendKind::Bsk {
                     // Enforce bsk 0.6+ native caller scope isolation (`caller_scope` on bsk_tabs, `scope` elsewhere)
-                    if let Some(arg_map) = params
-                        .get_mut("arguments")
-                        .and_then(Value::as_object_mut)
+                    if let Some(arg_map) =
+                        params.get_mut("arguments").and_then(Value::as_object_mut)
                     {
                         let scope_key = if raw_name == "bsk_tabs" {
                             "caller_scope"
@@ -879,10 +880,8 @@ async fn mcp_post(
                 match state.backend.rpc("tools/call", params).await {
                     Ok(res) => {
                         let final_res = if state.cfg.backend == ChromeBackendKind::Bsk {
-                            let is_err = res
-                                .get("isError")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
+                            let is_err =
+                                res.get("isError").and_then(Value::as_bool).unwrap_or(false);
                             if !is_err && raw_name == "bsk_session" && bsk_action == "start" {
                                 if let Some(sid) = extract_created_session_id(&res) {
                                     state.sessions.lock().await.insert(

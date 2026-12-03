@@ -422,7 +422,8 @@ impl GatewayState {
                             let ns_name = public_browser_tool_name(raw_name);
                             tool["name"] = json!(ns_name);
                             if platform == Platform::Google {
-                                if let Some(suffix) = gemini_screenshot_description_suffix(&ns_name) {
+                                if let Some(suffix) = gemini_screenshot_description_suffix(&ns_name)
+                                {
                                     let desc = tool
                                         .get("description")
                                         .and_then(Value::as_str)
@@ -673,7 +674,8 @@ impl GatewayState {
             } else {
                 self.cfg.allowed_roots.clone()
             };
-            if let Err(e) = validate_browser_tool_paths_lexical(chrome_tool, &args, &roots_for_check)
+            if let Err(e) =
+                validate_browser_tool_paths_lexical(chrome_tool, &args, &roots_for_check)
             {
                 return json!({
                     "isError": true,
