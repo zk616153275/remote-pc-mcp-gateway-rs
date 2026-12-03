@@ -547,7 +547,8 @@ fn summarize_browser_target(raw_name: &str, args: &Value) -> String {
             }
         }
         if let Some(sid) = args
-            .get("session_id")
+            .get("session")
+            .or_else(|| args.get("session_id"))
             .or_else(|| args.get("sessionId"))
             .and_then(Value::as_str)
         {
@@ -733,7 +734,7 @@ async fn mcp_post(
                 );
                 let owner = normalize_owner(&meta.owner);
 
-                // 2. Multi-tenant bsk session ownership check
+                // 2. Multi-tenant bsk session ownership check & native caller scope injection
                 let bsk_action = args
                     .get("action")
                     .and_then(Value::as_str)
@@ -741,15 +742,31 @@ async fn mcp_post(
                     .trim()
                     .to_ascii_lowercase();
                 let req_session_id = args
-                    .get("session_id")
+                    .get("session")
+                    .or_else(|| args.get("session_id"))
                     .or_else(|| args.get("sessionId"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from);
 
+                let mut params = params;
                 if state.cfg.backend == ChromeBackendKind::Bsk {
-                    // Prevent cross-tenant `bsk_session(action="stop", all=true)` or array bypass
+                    // Enforce bsk 0.6+ native caller scope isolation (`caller_scope` on bsk_tabs, `scope` elsewhere)
+                    if let Some(arg_map) = params
+                        .get_mut("arguments")
+                        .and_then(Value::as_object_mut)
+                    {
+                        let scope_key = if raw_name == "bsk_tabs" {
+                            "caller_scope"
+                        } else {
+                            "scope"
+                        };
+                        arg_map.insert(scope_key.to_string(), json!(owner));
+                    }
+
+                    // Prevent cross-tenant `bsk_session(action="stop", all=true)` or array bypass.
+                    // Omitting `session` (with `all` unset/false) is allowed and safely scoped to `owner`.
                     if raw_name == "bsk_session" && bsk_action == "stop" {
                         let stop_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
                         let array_ids: Vec<String> = args
@@ -765,7 +782,7 @@ async fn mcp_post(
                                     .collect()
                             })
                             .unwrap_or_default();
-                        if stop_all || (req_session_id.is_none() && array_ids.is_empty()) {
+                        if stop_all {
                             return (
                                 StatusCode::OK,
                                 Json(json!({
@@ -773,7 +790,7 @@ async fn mcp_post(
                                     "id": id,
                                     "result": {
                                         "isError": true,
-                                        "content": [{ "type": "text", "text": "bsk_session(stop) requires an explicit session_id owned by current caller; stopping all sessions is disabled in shared multi-client mode." }]
+                                        "content": [{ "type": "text", "text": "bsk_session(stop, all=true) is disabled in shared multi-client mode; omit 'all' or pass a session you own." }]
                                     }
                                 })),
                             )
