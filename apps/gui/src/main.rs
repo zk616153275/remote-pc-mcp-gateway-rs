@@ -2022,6 +2022,60 @@ async fn restart_application(app_handle: AppHandle, state: Arc<GuiState>) {
     }
 }
 
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        let msg = format!("[{ts}] GUI panic at {location}: {payload}\n");
+        let log_dir = state_root().join("logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let log_path = log_dir.join("gui-panic.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(msg.as_bytes());
+        }
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+            let title: Vec<u16> = "Remote PC MCP Gateway 启动失败"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let body_text = format!(
+                "GUI 启动失败，详情已写入：\n{}\n\n错误信息：\n{payload}\n\n位置：{location}",
+                log_path.display()
+            );
+            let body: Vec<u16> = body_text.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    body.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+
+        default_hook(info);
+    }));
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("job-runner") {
@@ -2031,6 +2085,8 @@ fn main() {
         }
         std::process::exit(2);
     }
+
+    install_panic_hook();
 
     let is_restarting = args.iter().any(|a| a == "--restarting");
     let auto_start = args.iter().any(|a| a == "--auto-start");
