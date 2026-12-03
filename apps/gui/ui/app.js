@@ -713,6 +713,31 @@ function applyEnvUi(env) {
 
 let lastBskProbe = null;
 let bskAutoCheckTimer = null;
+let bskRetryTimers = [];
+
+function clearBskRetryTimers() {
+  for (const id of bskRetryTimers) clearTimeout(id);
+  bskRetryTimers = [];
+}
+
+function scheduleBskStartupChecks() {
+  clearBskRetryTimers();
+  if (($("cfg-chrome-backend")?.value || currentConfig?.gateway?.chromeBackend) !== "bsk") {
+    return;
+  }
+  checkBskConnectivity(false);
+  for (const delayMs of [2000, 5000]) {
+    const tid = setTimeout(() => {
+      if (
+        ($("cfg-chrome-backend")?.value || currentConfig?.gateway?.chromeBackend) === "bsk" &&
+        !lastBskProbe?.ready
+      ) {
+        checkBskConnectivity(false);
+      }
+    }, delayMs);
+    bskRetryTimers.push(tid);
+  }
+}
 
 function updateBskDashboardBanner() {
   const banner = $("bsk-missing-banner");
@@ -1746,7 +1771,11 @@ function formatModeLabel(mode) {
 }
 
 function applyStatus(st) {
+  const wasRunning = lastRunning;
   lastRunning = Boolean(st.running);
+  if (!wasRunning && lastRunning) {
+    scheduleBskStartupChecks();
+  }
   const isExternal = st.running && st.managedBy === "external";
   const pill = $("status-pill");
   pill.classList.toggle("running", st.running);
@@ -2299,6 +2328,7 @@ $("btn-start").addEventListener("click", async () => {
     isStarting = false;
     setDirty(false);
     applyStatus(st);
+    scheduleBskStartupChecks();
     toast(t("toastStarted"));
   } catch (e) {
     isStarting = false;
@@ -2322,6 +2352,7 @@ $("btn-restart").addEventListener("click", async () => {
     isRestarting = false;
     setDirty(false);
     applyStatus(st);
+    scheduleBskStartupChecks();
     toast(t("toastRestarted"));
   } catch (e) {
     isRestarting = false;
@@ -2336,6 +2367,9 @@ $("btn-stop").addEventListener("click", async () => {
     const st = await invoke("stop_services");
     showAlert("");
     applyStatus(st);
+    if (($("cfg-chrome-backend")?.value || currentConfig?.gateway?.chromeBackend) === "bsk") {
+      checkBskConnectivity(false);
+    }
     toast(t("toastStopped"));
   } catch (e) {
     showAlert(String(e));
@@ -2372,7 +2406,7 @@ async function init() {
     await refreshLive();
     restartPollTimer(pollIntervalMs);
     if (cfg?.gateway?.chromeBackend === "bsk") {
-      checkBskConnectivity(false);
+      scheduleBskStartupChecks();
     }
     startBskAutoCheckLoop();
   } catch (e) {
