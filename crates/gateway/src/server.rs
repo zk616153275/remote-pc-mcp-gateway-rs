@@ -415,9 +415,6 @@ impl GatewayState {
                             let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
                                 continue;
                             };
-                            if raw_name == "select_page" {
-                                continue;
-                            }
                             let mut tool = item.clone();
                             let ns_name = public_browser_tool_name(raw_name);
                             tool["name"] = json!(ns_name);

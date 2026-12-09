@@ -6,7 +6,6 @@
     "mode": "readwrite",
     "enableCommands": true,
     "enableChrome": true,
-    "chromeBackend": "chromeDevtools",
     "enableContextTools": false,
     "localPort": 18787,
     "secret": "GENERATE_ON_FIRST_RUN",
@@ -52,7 +51,6 @@
     "fsInternal": 18848,
     "fsBearer": 18849,
     "workbench": 18623,
-    "chromeCdp": 9222,
     "chromeMcp": 18619,
     "reuseExistingChromeMcp": false
   },

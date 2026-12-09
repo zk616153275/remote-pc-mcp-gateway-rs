@@ -31,7 +31,7 @@ remote-pc-mcp-gateway-rs/
 │   ├── workbench/                  # Command execution workbench with Win32 Job Object runner
 │   ├── gateway/                    # Streamable HTTP MCP gateway, OAuth 2.1/PKCE/DCR & lanes
 │   ├── bridge/                     # Tunnel supervisor (Cloudflare Fake-IP bypass & SSH -R)
-│   └── chrome-broker/              # Pluggable Browser MCP broker (chrome-devtools-mcp & BrowserSkill bsk)
+│   └── chrome-broker/              # BrowserSkill (bsk) stdio → Streamable HTTP MCP broker
 ├── apps/
 │   └── gui/                        # Tauri v2 native desktop console & system tray
 ├── bins/
@@ -116,9 +116,8 @@ remote-pc-mcp-gateway-rs/
 
 ### 4.5 Browser Broker (`crates/chrome-broker`)
 
-- Pluggable stdio → Streamable HTTP browser MCP broker supporting two backends via `gateway.chromeBackend`:
-  - `chromeDevtools` (default): supervises `chrome-devtools-mcp@latest` on demand with `select_page` stripped and explicit `pageId` isolation.
-  - `bsk` (BrowserSkill 0.6.0+): supervises `bsk daemon start --foreground` (`BskDaemonSupervisor`) and `bsk mcp` (`BSK_AUTO_START=0`) with `owner → session_id` multi-tenant isolation, timeout session cleanup, and protocol version skew detection.
+- Native stdio → Streamable HTTP MCP broker for **BrowserSkill (`bsk` 0.6.0+)** (zero Node.js dependency):
+  - Supervises `bsk daemon start --foreground` (`BskDaemonSupervisor`) and `bsk mcp` (`BSK_AUTO_START=0`) with `owner → session_id` multi-tenant isolation, `scope`/`caller_scope` injection, timeout session cleanup, and protocol version skew detection.
 - Governed by Win32 Job Object (`ChildJobGuard`) to guarantee zero orphaned processes.
 - Unified `AllowedRoots` file read/write validation via `crates/core/src/browser_policy.rs` across both Gateway and Broker.
 

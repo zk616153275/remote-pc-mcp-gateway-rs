@@ -15,7 +15,7 @@ For complete environment prerequisites, configuration fields, and BrowserSkill (
 - **Built-in Fast Filesystem MCP**: 18 filesystem tools powered by embedded ripgrep (`ignore`, `grep-searcher`, `grep-regex`) with an 8 MiB response budget guard and structured audit logging.
 - **Tunnels & Bridge**: Built-in Cloudflare Tunnel management (with automatic bypass for Clash/Mihomo `198.18.0.0/15` Fake-IP ranges) and resilient OpenSSH `-R` reverse tunnel supervision with auto-reconnect backoff.
 - **Native Desktop GUI (`apps/gui`)**: Tauri v2 desktop console and system tray with zero Node frontend build dependencies. Features single-instance auto-wake, seamless background attach, live AI command activity streaming, and automatic WebView2 memory release on window close.
-- **Pluggable Browser Broker (`crates/chrome-broker`)**: Supports both `chrome-devtools-mcp` (CDP `:9222`, `select_page` isolation) and **BrowserSkill (`bsk` 0.6.0+)** (real logged-in Chrome/Edge profile via extension, managed `bsk daemon` under Win32 Job Object, `scope`/`owner` multi-tenant isolation, and unified `AllowedRoots` file-path guard).
+- **BrowserSkill Broker (`crates/chrome-broker`)**: Native stdio → Streamable HTTP broker for **BrowserSkill (`bsk` 0.6.0+)** — reuses your real logged-in Chrome/Edge profile via extension, manages `bsk daemon` + `bsk mcp` under Win32 Job Object (`BSK_AUTO_START=0`), enforces `scope`/`owner` multi-tenant isolation, and validates file paths against `AllowedRoots` (zero Node.js dependency).
 
 ---
 
@@ -29,7 +29,7 @@ remote-pc-mcp-gateway-rs/
 │   └── rpc-mcp/              # Unified multi-subcommand CLI entry point
 ├── crates/
 │   ├── bridge/               # Cloudflare & SSH reverse tunnel orchestration
-│   ├── chrome-broker/        # On-demand Chrome DevTools MCP sidecar manager
+│   ├── chrome-broker/        # On-demand BrowserSkill (bsk) MCP sidecar manager
 │   ├── core/                 # Config, security path guards, instance lock & audit log
 │   ├── fs-mcp/               # 18 FS tools with embedded ripgrep search & budget limits
 │   ├── gateway/              # Streamable HTTP MCP gateway, OAuth 2.1 & lane isolation
@@ -46,7 +46,7 @@ remote-pc-mcp-gateway-rs/
 1. Download and extract `remote-pc-mcp-gateway-windows-x86_64.zip` from GitHub Releases.
 2. Double-click **`Start-GUI.bat`** to open the desktop console (auto-generates `config\config.local.json` and random secrets on first run).
 3. Add at least one allowed workspace folder in **Roots & Guards**, and click **Download cloudflared** if using Cloudflare Tunnel mode.
-4. *(Optional)* For logged-in browser automation via **BrowserSkill (`bsk`)**, install `bsk` CLI (>= 0.6.0) + the BrowserSkill Chrome/Edge extension (see [`docs/setup-and-environment.md`](./docs/setup-and-environment.md)), then select `BrowserSkill (bsk) MCP` in **Roots & Guards**.
+4. *(Optional)* For logged-in browser automation via **BrowserSkill (`bsk`)**, install `bsk` CLI (>= 0.6.0) + the BrowserSkill Chrome/Edge extension (see [`docs/setup-and-environment.md`](./docs/setup-and-environment.md)), then enable **Browser Automation (BrowserSkill)** in **Roots & Guards**.
 5. Click **Start Services**, copy the generated **MCP Server URL** and **Owner Approval Key**, and paste them into ChatGPT or Google Gemini.
 
 ---
@@ -57,7 +57,7 @@ remote-pc-mcp-gateway-rs/
 
 - [Rust](https://rustup.rs/) (1.78+ recommended, `stable-x86_64-pc-windows-gnu` on Windows)
 - (Windows GUI) WebView2 Runtime (pre-installed on Windows 10/11)
-- (Workbench / Tunnels / Browser) PowerShell 7 (`pwsh.exe`), Git, optional `cloudflared.exe` / OpenSSH Client, and for browser automation either Node.js (`chromeDevtools` backend) or **BrowserSkill `bsk.exe` (>= 0.6.0) + BrowserSkill Chrome/Edge extension** (`bsk` backend). See [`docs/setup-and-environment.md`](./docs/setup-and-environment.md) for exact install commands and verification steps.
+- (Workbench / Tunnels / Browser) PowerShell 7 (`pwsh.exe`), Git, optional `cloudflared.exe` / OpenSSH Client, and for browser automation **BrowserSkill `bsk.exe` (>= 0.6.0) + BrowserSkill Chrome/Edge extension** (zero Node.js required). See [`docs/setup-and-environment.md`](./docs/setup-and-environment.md) for exact install commands and verification steps.
 
 ### Building & Testing
 
@@ -108,8 +108,8 @@ Preconfigured launcher scripts for Windows:
 # 3. All-in-One Mode (Unified FS + Workbench + Gateway + optional Cloudflare Tunnel)
 .\target\release\rpc-mcp.exe up --config .\config\config.local.json --cloudflared .\tools\cloudflared.exe
 
-# 4. Chrome DevTools MCP Sidecar Proxy
-.\target\release\rpc-mcp.exe chrome-broker --port 18619 --cdp-port 9222
+# 4. BrowserSkill (bsk) MCP Sidecar Proxy
+.\target\release\rpc-mcp.exe chrome-broker --port 18619
 ```
 
 ---

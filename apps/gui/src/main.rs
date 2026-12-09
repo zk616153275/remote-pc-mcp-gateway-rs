@@ -16,7 +16,7 @@ use rpc_mcp_chrome_broker::{
     ChromeBrokerConfig, SidecarBackend,
 };
 use rpc_mcp_core::browser_policy::resolve_bsk_bin;
-use rpc_mcp_core::config::{AppConfig, BskConfig, ChromeBackendKind, RetentionConfig};
+use rpc_mcp_core::config::{AppConfig, BskConfig, RetentionConfig};
 use rpc_mcp_core::instance_lock::InstanceLock;
 use rpc_mcp_core::path_guard::AllowedRoots;
 use rpc_mcp_core::retention::{
@@ -409,7 +409,6 @@ struct EnvCheck {
     pwsh_ok: bool,
     cloudflared_ok: bool,
     ssh_ok: bool,
-    node_ok: bool,
     bsk_ok: bool,
 }
 
@@ -652,7 +651,6 @@ fn check_env() -> EnvCheck {
         cloudflared_ok: find_cloudflared().is_some() || cmd_exists("cloudflared.exe"),
         ssh_ok: std::path::Path::new(r"C:\Windows\System32\OpenSSH\ssh.exe").exists()
             || cmd_exists("ssh.exe"),
-        node_ok: cmd_exists("node.exe"),
         bsk_ok: cmd_exists(&bsk_bin),
     }
 }
@@ -1478,65 +1476,46 @@ async fn start_services_inner(cfg: AppConfig, state: &Arc<GuiState>) -> Result<(
     if cfg.gateway.enable_chrome {
         match TcpListener::bind(("127.0.0.1", cfg.local_ports.chrome_mcp)).await {
             Ok(ch_listener) => {
-                let mut ch_cfg = match cfg.gateway.chrome_backend {
-                    ChromeBackendKind::Bsk => {
-                        let mut c =
-                            ChromeBrokerConfig::default_bsk(cfg.local_ports.chrome_mcp, &cfg.bsk);
-                        match BskDaemonSupervisor::start(&cfg.bsk).await {
-                            Ok(sup) => {
-                                let probe = sup.probe().await;
-                                if probe.ready {
-                                    state
-                                        .push_log(
-                                            "ok",
-                                            "BSK",
-                                            format!(
-                                                "BrowserSkill 已连通 (CLI={}, 扩展={})",
-                                                probe.cli_version.as_deref().unwrap_or("ok"),
-                                                probe
-                                                    .extension_version
-                                                    .as_deref()
-                                                    .unwrap_or("connected")
-                                            ),
-                                        )
-                                        .await;
-                                } else {
-                                    state
-                                        .push_log(
-                                            "warn",
-                                            "BSK",
-                                            format!(
-                                                "BrowserSkill 状态异常: {} {}",
-                                                probe
-                                                    .error
-                                                    .as_deref()
-                                                    .unwrap_or("未检测到扩展连接"),
-                                                probe.hint.as_deref().unwrap_or("")
-                                            ),
-                                        )
-                                        .await;
-                                }
-                                let sup = Arc::new(sup);
-                                c.bsk_daemon = Some(Arc::clone(&sup));
-                                bsk_daemon = Some(sup);
-                            }
-                            Err(e) => {
-                                state
-                                    .push_log(
-                                        "warn",
-                                        "BSK",
-                                        format!("受管 bsk daemon 启动失败: {e}"),
-                                    )
-                                    .await;
-                            }
+                let mut ch_cfg =
+                    ChromeBrokerConfig::default_bsk(cfg.local_ports.chrome_mcp, &cfg.bsk);
+                match BskDaemonSupervisor::start(&cfg.bsk).await {
+                    Ok(sup) => {
+                        let probe = sup.probe().await;
+                        if probe.ready {
+                            state
+                                .push_log(
+                                    "ok",
+                                    "BSK",
+                                    format!(
+                                        "BrowserSkill 已连通 (CLI={}, 扩展={})",
+                                        probe.cli_version.as_deref().unwrap_or("ok"),
+                                        probe.extension_version.as_deref().unwrap_or("connected")
+                                    ),
+                                )
+                                .await;
+                        } else {
+                            state
+                                .push_log(
+                                    "warn",
+                                    "BSK",
+                                    format!(
+                                        "BrowserSkill 状态异常: {} {}",
+                                        probe.error.as_deref().unwrap_or("未检测到扩展连接"),
+                                        probe.hint.as_deref().unwrap_or("")
+                                    ),
+                                )
+                                .await;
                         }
-                        c
+                        let sup = Arc::new(sup);
+                        ch_cfg.bsk_daemon = Some(Arc::clone(&sup));
+                        bsk_daemon = Some(sup);
                     }
-                    ChromeBackendKind::ChromeDevtools => ChromeBrokerConfig::default_npx(
-                        cfg.local_ports.chrome_mcp,
-                        cfg.local_ports.chrome_cdp,
-                    ),
-                };
+                    Err(e) => {
+                        state
+                            .push_log("warn", "BSK", format!("受管 bsk daemon 启动失败: {e}"))
+                            .await;
+                    }
+                }
                 ch_cfg.bearer_token = if chrome_token.is_empty() {
                     None
                 } else {
@@ -1550,16 +1529,10 @@ async fn start_services_inner(cfg: AppConfig, state: &Arc<GuiState>) -> Result<(
                 }));
                 chrome_backend = Some(backend);
                 chrome_ok = true;
-                let detail = match cfg.gateway.chrome_backend {
-                    ChromeBackendKind::Bsk => format!(
-                        "BrowserSkill Broker 已就绪 (:{}, 后端=bsk · BSK_AUTO_START=0)",
-                        cfg.local_ports.chrome_mcp
-                    ),
-                    ChromeBackendKind::ChromeDevtools => format!(
-                        "Sidecar Broker 已就绪 (:{}, Bearer 鉴权 · 按需对接 CDP :{})",
-                        cfg.local_ports.chrome_mcp, cfg.local_ports.chrome_cdp
-                    ),
-                };
+                let detail = format!(
+                    "BrowserSkill Broker 已就绪 (:{}, 后端=bsk · BSK_AUTO_START=0)",
+                    cfg.local_ports.chrome_mcp
+                );
                 state.push_log("ok", "CHROME", detail).await;
             }
             Err(e) => {

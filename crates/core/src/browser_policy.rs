@@ -1,4 +1,4 @@
-//! Shared browser backend policy helpers for both `chrome-devtools-mcp` and `bsk` (BrowserSkill).
+//! Shared browser backend policy helpers for BrowserSkill (`bsk`).
 //!
 //! Centralizes tool naming, file-path extraction/validation against `AllowedRoots`,
 //! Google Gemini Web screenshot adaptation, and `bsk` binary discovery so Gateway and
@@ -15,7 +15,7 @@ pub fn is_browser_tool_name(name: &str) -> bool {
 
 /// Converts an upstream browser MCP tool name into the public Gateway tool name.
 /// - `bsk_*` tools are passed through verbatim to avoid double prefixes (`chrome_bsk_*`).
-/// - All other tools (e.g. `chrome-devtools-mcp`) are prefixed with `chrome_`.
+/// - All other tools are prefixed with `chrome_`.
 pub fn public_browser_tool_name(raw_name: &str) -> String {
     if raw_name.starts_with("bsk_") {
         raw_name.to_string()
@@ -183,7 +183,7 @@ pub fn extract_browser_tool_paths(
         .trim()
         .to_ascii_lowercase();
 
-    // 1. Standard chrome-devtools-mcp file read/write parameters
+    // 1. Generic browser file read/write parameters
     for k in [
         "filePath",
         "filePaths",
@@ -340,18 +340,7 @@ pub fn validate_browser_tool_paths_fs(
 
 /// Returns an error message if a Google Gemini Web screenshot call is missing an explicit disk output path.
 pub fn check_gemini_screenshot_path(raw_tool: &str, args: &Value) -> Option<&'static str> {
-    if raw_tool == "take_screenshot" {
-        let has_path = args
-            .get("filePath")
-            .and_then(Value::as_str)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        if !has_path {
-            return Some(
-                "Google Gemini Web strips inline MCP image blocks to {}. Pass an explicit absolute filePath inside an allowed directory.",
-            );
-        }
-    } else if raw_tool == "bsk_inspect" {
+    if raw_tool == "bsk_inspect" {
         let is_screenshot = args
             .get("action")
             .and_then(Value::as_str)
@@ -376,9 +365,6 @@ pub fn check_gemini_screenshot_path(raw_tool: &str, args: &Value) -> Option<&'st
 /// Returns the description suffix appended for Google Gemini Web screenshot tools.
 pub fn gemini_screenshot_description_suffix(public_name: &str) -> Option<&'static str> {
     match public_name {
-        "chrome_take_screenshot" => Some(
-            " In Google Gemini Web, inline image blocks are stripped to {}; always pass an explicit absolute filePath inside an allowed directory.",
-        ),
         "bsk_inspect" => Some(
             " In Google Gemini Web, inline image blocks are stripped to {}; when using action='screenshot', always pass an explicit absolute 'out' path inside an allowed directory.",
         ),
@@ -460,7 +446,7 @@ mod tests {
         )
         .is_err());
 
-        // chrome-devtools sourcePath / outputDirPath outside allowed root rejected
+        // Generic browser sourcePath / outputDirPath outside allowed root rejected
         assert!(validate_browser_tool_paths_lexical(
             "evaluate_script",
             &json!({ "sourcePath": r"C:\Windows\win.ini" }),

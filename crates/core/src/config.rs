@@ -74,23 +74,6 @@ impl Default for VpsConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum ChromeBackendKind {
-    #[default]
-    ChromeDevtools,
-    Bsk,
-}
-
-impl ChromeBackendKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::ChromeDevtools => "chromeDevtools",
-            Self::Bsk => "bsk",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BskConfig {
@@ -120,7 +103,6 @@ pub struct GatewayConfig {
     pub mode: String,
     pub enable_commands: bool,
     pub enable_chrome: bool,
-    pub chrome_backend: ChromeBackendKind,
     pub enable_context_tools: bool,
     pub local_port: u16,
     pub secret: String,
@@ -134,7 +116,6 @@ impl Default for GatewayConfig {
             mode: "readwrite".to_string(),
             enable_commands: true,
             enable_chrome: true,
-            chrome_backend: ChromeBackendKind::ChromeDevtools,
             enable_context_tools: false,
             local_port: 18787,
             secret: String::new(),
@@ -184,7 +165,6 @@ pub struct LocalPortsConfig {
     pub fs_internal: u16,
     pub fs_bearer: u16,
     pub workbench: u16,
-    pub chrome_cdp: u16,
     pub chrome_mcp: u16,
     pub reuse_existing_chrome_mcp: bool,
 }
@@ -195,7 +175,6 @@ impl Default for LocalPortsConfig {
             fs_internal: 18848,
             fs_bearer: 18849,
             workbench: 18623,
-            chrome_cdp: 9222,
             chrome_mcp: 18619,
             reuse_existing_chrome_mcp: false,
         }
@@ -306,5 +285,16 @@ mod tests {
             cfg.extra.get("customFlag").and_then(Value::as_i64),
             Some(42)
         );
+    }
+
+    #[test]
+    fn ignores_legacy_chrome_devtools_and_cdp_fields() {
+        let raw = r#"{
+            "gateway": { "enableChrome": true, "chromeBackend": "chromeDevtools" },
+            "localPorts": { "chromeCdp": 9222, "chromeMcp": 18619 }
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        assert!(cfg.gateway.enable_chrome);
+        assert_eq!(cfg.local_ports.chrome_mcp, 18619);
     }
 }

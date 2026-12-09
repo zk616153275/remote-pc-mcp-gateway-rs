@@ -68,7 +68,10 @@ fn apply_bsk_env(cmd: &mut Command, cfg: &BskConfig, auto_start_zero: bool) {
     if !cfg.home.trim().is_empty() {
         cmd.env("BSK_HOME", cfg.home.trim());
     }
-    cmd.env("BSK_DAEMON_IDLE", daemon_idle_env_value(cfg.daemon_idle_secs));
+    cmd.env(
+        "BSK_DAEMON_IDLE",
+        daemon_idle_env_value(cfg.daemon_idle_secs),
+    );
     if cfg.session_idle_secs > 0 {
         cmd.env("BSK_SESSION_IDLE", format!("{}s", cfg.session_idle_secs));
     }
@@ -525,9 +528,7 @@ fn spawn_monitor(core: Arc<SupervisorCore>, mut shutdown_rx: watch::Receiver<boo
             };
 
             if let Some(status) = exited_status {
-                warn!(
-                    "Managed bsk daemon exited ({status}); auto-restarting in {backoff_secs}s"
-                );
+                warn!("Managed bsk daemon exited ({status}); auto-restarting in {backoff_secs}s");
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() || core.is_stopping() {
@@ -711,8 +712,8 @@ impl BskDaemonSupervisor {
                 5_000,
             )
             .await;
-            let _ = run_bsk_capture(&self.core.bin, &self.core.cfg, &["daemon", "stop"], 3_000)
-                .await;
+            let _ =
+                run_bsk_capture(&self.core.bin, &self.core.cfg, &["daemon", "stop"], 3_000).await;
             let _ = md.child.kill().await;
             drop(md._job);
         }
@@ -731,7 +732,9 @@ mod tests {
 
     #[test]
     fn detects_named_pipe_permission_mismatch_errors() {
-        assert!(is_permission_mismatch_error(Some("Access denied (os error 5)")));
+        assert!(is_permission_mismatch_error(Some(
+            "Access denied (os error 5)"
+        )));
         assert!(is_permission_mismatch_error(Some("管道拒绝访问")));
         assert!(!is_permission_mismatch_error(Some("daemon not running")));
         assert!(!is_permission_mismatch_error(None));

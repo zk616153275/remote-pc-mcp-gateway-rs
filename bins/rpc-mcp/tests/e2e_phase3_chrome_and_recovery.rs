@@ -1,135 +1,33 @@
 use reqwest::Client;
 use rpc_mcp_chrome_broker::{build_router as build_chrome_router, ChromeBrokerConfig};
-use rpc_mcp_core::config::ChromeBackendKind;
 use rpc_mcp_core::path_guard::AllowedRoots;
 use rpc_mcp_gateway::TaskJournal;
 use serde_json::{json, Value};
 use std::fs;
 use tokio::net::TcpListener;
 
+fn resolve_test_pwsh() -> String {
+    for candidate in [
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        r"C:\Program Files\PowerShell\7-preview\pwsh.exe",
+    ] {
+        if std::path::Path::new(candidate).exists() {
+            return candidate.to_string();
+        }
+    }
+    if cfg!(windows) {
+        "pwsh.exe".to_string()
+    } else {
+        "pwsh".to_string()
+    }
+}
+
 #[tokio::test]
-async fn e2e_chrome_broker_sidecar_isolation_and_task_journal() {
-    let tmp = std::env::temp_dir().join(format!("rmcp-p3-{}", std::process::id()));
-    fs::create_dir_all(&tmp).unwrap();
-
-    // Mock stdio MCP server in Node.js simulating upstream chrome-devtools-mcp
-    let mock_js = tmp.join("mock-chrome-mcp.mjs");
-    fs::write(
-        &mock_js,
-        r#"
-import readline from "node:readline";
-const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", (line) => {
-  const msg = JSON.parse(line);
-  if (msg.id === undefined) return;
-  if (msg.method === "initialize") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "mock-chrome", version: "1.14.0" } } }) + "\n");
-  } else if (msg.method === "tools/list") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [
-      { name: "list_pages", description: "List tabs", inputSchema: { type: "object", properties: {} } },
-      { name: "select_page", description: "Unsafe shared select", inputSchema: { type: "object", properties: {} } }
-    ] } }) + "\n");
-  } else if (msg.method === "tools/call") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "mock-called:" + msg.params.name }] } }) + "\n");
-  }
-});
-"#,
-    )
-    .unwrap();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (app, backend) = build_chrome_router(ChromeBrokerConfig {
-        host: "127.0.0.1".into(),
-        port,
-        bearer_token: Some("chrome-tok".into()),
-        backend: ChromeBackendKind::ChromeDevtools,
-        command: "node".into(),
-        args: vec![mock_js.to_string_lossy().to_string()],
-        env: Vec::new(),
-        timeout_ms: 10_000,
-        audit_log: None,
-        allowed_roots: None,
-        bsk: None,
-        bsk_daemon: None,
-    });
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let client = Client::new();
-    let base = format!("http://127.0.0.1:{port}");
-
-    // 1. Lazy start: generation is 0 before first tool call
-    let hz: Value = client
-        .get(format!("{base}/healthz"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(hz["ok"], true);
-    assert_eq!(hz["generation"], 0);
-
-    // 2. tools/list triggers lazy spawn and strips select_page
-    let list: Value = client
-        .post(format!("{base}/mcp"))
-        .bearer_auth("chrome-tok")
-        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "list_pages");
-
-    // 3. Direct select_page call is blocked by broker
-    let blocked: Value = client
-        .post(format!("{base}/mcp"))
-        .bearer_auth("chrome-tok")
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": { "name": "select_page", "arguments": {} }
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(blocked["result"]["isError"], true);
-
-    // 4. Valid list_pages call forwards cleanly to sidecar
-    let ok_call: Value = client
-        .post(format!("{base}/mcp"))
-        .bearer_auth("chrome-tok")
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": { "name": "list_pages", "arguments": {} }
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        ok_call["result"]["content"][0]["text"],
-        "mock-called:list_pages"
-    );
-
-    backend.shutdown().await;
-
-    // 5. TaskJournal persistence across restart
+async fn e2e_task_journal_persistence_and_owner_isolation() {
+    let tmp = std::env::temp_dir().join(format!("rmcp-p3-journal-{}", std::process::id()));
     let jdir = tmp.join("journal");
+    fs::create_dir_all(&jdir).unwrap();
+
     {
         let j = TaskJournal::new(Some(jdir.clone()));
         j.record_running("task-1".into(), "owner-a".into(), "run_command".into());
@@ -152,61 +50,81 @@ async fn e2e_bsk_broker_env_session_isolation_and_path_guard() {
     let allowed_dir = tmp.join("allowed");
     fs::create_dir_all(&allowed_dir).unwrap();
 
-    // Mock stdio MCP server simulating `bsk mcp` (0.6.0)
-    let mock_js = tmp.join("mock-bsk-mcp.mjs");
+    // Pure PowerShell 7 mock stdio MCP server simulating `bsk mcp` (0.6.0), zero Node.js dependency
+    let mock_ps1 = tmp.join("mock-bsk-mcp.ps1");
     fs::write(
-        &mock_js,
+        &mock_ps1,
         r#"
-import readline from "node:readline";
-let seq = 0;
-const sessions = [];
-const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", (line) => {
-  const msg = JSON.parse(line);
-  if (msg.id === undefined) return;
-  if (msg.method === "initialize") {
-    process.stdout.write(JSON.stringify({
-      jsonrpc: "2.0",
-      id: msg.id,
-      result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "browser-skill", version: "0.6.0" } }
-    }) + "\n");
-  } else if (msg.method === "tools/list") {
-    process.stdout.write(JSON.stringify({
-      jsonrpc: "2.0",
-      id: msg.id,
-      result: { tools: [
-        { name: "bsk_session", description: "Session lifecycle", inputSchema: { type: "object" } },
-        { name: "bsk_inspect", description: "Inspect/screenshot", inputSchema: { type: "object" } },
-        { name: "bsk_interact", description: "Interact", inputSchema: { type: "object" } }
-      ] }
-    }) + "\n");
-  } else if (msg.method === "tools/call") {
-    const name = msg.params.name;
-    const args = msg.params.arguments || {};
-    if (name === "bsk_session" && args.action === "start") {
-      seq += 1;
-      const sid = "s_" + seq;
-      sessions.push({ session_id: sid, auto_start_env: process.env.BSK_AUTO_START || "" });
-      process.stdout.write(JSON.stringify({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: { content: [{ type: "text", text: JSON.stringify({ session_id: sid, auto_start_env: process.env.BSK_AUTO_START || "" }) }] }
-      }) + "\n");
-    } else if (name === "bsk_session" && args.action === "list") {
-      process.stdout.write(JSON.stringify({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: { content: [{ type: "text", text: JSON.stringify({ sessions }) }] }
-      }) + "\n");
+$ErrorActionPreference = 'Stop'
+$seq = 0
+$sessions = [System.Collections.ArrayList]::new()
+
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $msg = $line | ConvertFrom-Json
+    if ($null -eq $msg.id) { continue }
+    $method = [string]$msg.method
+    if ($method -eq 'initialize') {
+        $resp = @{
+            jsonrpc = '2.0'
+            id = $msg.id
+            result = @{
+                protocolVersion = '2025-06-18'
+                capabilities = @{ tools = @{} }
+                serverInfo = @{ name = 'browser-skill'; version = '0.6.0' }
+            }
+        }
+    } elseif ($method -eq 'tools/list') {
+        $resp = @{
+            jsonrpc = '2.0'
+            id = $msg.id
+            result = @{
+                tools = @(
+                    @{ name = 'bsk_session'; description = 'Session lifecycle'; inputSchema = @{ type = 'object' } },
+                    @{ name = 'bsk_inspect'; description = 'Inspect/screenshot'; inputSchema = @{ type = 'object' } },
+                    @{ name = 'bsk_interact'; description = 'Interact'; inputSchema = @{ type = 'object' } }
+                )
+            }
+        }
+    } elseif ($method -eq 'tools/call') {
+        $name = [string]$msg.params.name
+        $args = $msg.params.arguments
+        $action = if ($null -ne $args -and $null -ne $args.action) { [string]$args.action } else { '' }
+        if ($name -eq 'bsk_session' -and $action -eq 'start') {
+            $seq++
+            $sid = "s_$seq"
+            $autoStart = if ($null -ne $env:BSK_AUTO_START) { [string]$env:BSK_AUTO_START } else { '' }
+            [void]$sessions.Add(@{ session_id = $sid; auto_start_env = $autoStart })
+            $payload = (@{ session_id = $sid; auto_start_env = $autoStart } | ConvertTo-Json -Compress)
+            $resp = @{
+                jsonrpc = '2.0'
+                id = $msg.id
+                result = @{ content = @(@{ type = 'text'; text = $payload }) }
+            }
+        } elseif ($name -eq 'bsk_session' -and $action -eq 'list') {
+            $payload = (@{ sessions = @($sessions) } | ConvertTo-Json -Compress -Depth 6)
+            $resp = @{
+                jsonrpc = '2.0'
+                id = $msg.id
+                result = @{ content = @(@{ type = 'text'; text = $payload }) }
+            }
+        } else {
+            $resp = @{
+                jsonrpc = '2.0'
+                id = $msg.id
+                result = @{ content = @(@{ type = 'text'; text = "ok:${name}:${action}" }) }
+            }
+        }
     } else {
-      process.stdout.write(JSON.stringify({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: { content: [{ type: "text", text: "ok:" + name + ":" + (args.action || "") }] }
-      }) + "\n");
+        $resp = @{
+            jsonrpc = '2.0'
+            id = $msg.id
+            error = @{ code = -32601; message = "Method not found: $method" }
+        }
     }
-  }
-});
+    [Console]::Out.WriteLine(($resp | ConvertTo-Json -Compress -Depth 10))
+    [Console]::Out.Flush()
+}
 "#,
     )
     .unwrap();
@@ -218,11 +136,15 @@ rl.on("line", (line) => {
         host: "127.0.0.1".into(),
         port,
         bearer_token: Some("bsk-tok".into()),
-        backend: ChromeBackendKind::Bsk,
-        command: "node".into(),
-        args: vec![mock_js.to_string_lossy().to_string()],
+        command: resolve_test_pwsh(),
+        args: vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-File".into(),
+            mock_ps1.to_string_lossy().to_string(),
+        ],
         env: vec![("BSK_AUTO_START".into(), "0".into())],
-        timeout_ms: 10_000,
+        timeout_ms: 15_000,
         audit_log: None,
         allowed_roots: Some(roots),
         bsk: None,
@@ -234,6 +156,44 @@ rl.on("line", (line) => {
 
     let client = Client::new();
     let base = format!("http://127.0.0.1:{port}");
+
+    // 0. Lazy start: generation is 0 before first tool call
+    let hz: Value = client
+        .get(format!("{base}/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hz["ok"], true);
+    assert_eq!(hz["backend"], "bsk");
+    assert_eq!(hz["generation"], 0);
+
+    // 0b. tools/list triggers lazy spawn and returns bsk_* tools intact
+    let list: Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth("bsk-tok")
+        .json(&json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/list" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0]["name"], "bsk_session");
+
+    let hz2: Value = client
+        .get(format!("{base}/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hz2["generation"], 1);
 
     // 1. Alice starts session s_1 and verifies BSK_AUTO_START=0 reached the sidecar
     let s1: Value = client

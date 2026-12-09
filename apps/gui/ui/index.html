@@ -77,7 +77,6 @@
           <button class="env-chip" id="env-pwsh" type="button" data-dep="pwsh" title="PowerShell 7（点击查看安装指引）"><i></i>PWSH 7</button>
           <button class="env-chip" id="env-cf" type="button" data-dep="cf" title="Cloudflared（点击一键下载或安装）"><i></i>Cloudflared</button>
           <button class="env-chip" id="env-ssh" type="button" data-dep="ssh" title="OpenSSH（点击查看安装指引）"><i></i>OpenSSH</button>
-          <button class="env-chip" id="env-node" type="button" data-dep="node" title="Node.js（点击查看安装指引）"><i></i>Node</button>
           <button class="env-chip" id="env-bsk" type="button" data-dep="bsk" title="BrowserSkill CLI 与 Chrome 扩展（点击查看安装指引）"><i></i>BrowserSkill</button>
         </div>
       </div>
@@ -486,17 +485,10 @@
           </div>
           <div class="switch-row">
             <div>
-              <div class="sw-title" data-i18n="swChromeTitle">浏览器自动化（Chrome / BrowserSkill）</div>
-              <div class="sw-desc" data-i18n="swChromeDesc">按需懒加载浏览器 MCP 后端：支持 Chrome DevTools（9222）或 BrowserSkill（复用真实登录态，需安装 Chrome 扩展）。</div>
+              <div class="sw-title" data-i18n="swChromeTitle">浏览器自动化（BrowserSkill）</div>
+              <div class="sw-desc" data-i18n="swChromeDesc">按需懒加载 BrowserSkill (bsk) 浏览器 MCP 后端（复用真实登录态，需安装 bsk CLI 与 Chrome / Edge 扩展）。</div>
             </div>
             <label class="switch"><input type="checkbox" id="chk-chrome"><span></span></label>
-          </div>
-          <div class="field" style="margin-top:10px;">
-            <label for="cfg-chrome-backend">浏览器后端引擎（保存并重启服务生效）</label>
-            <select id="cfg-chrome-backend">
-              <option value="chromeDevtools">Chrome DevTools MCP（标准 CDP :9222）</option>
-              <option value="bsk">BrowserSkill (bsk) MCP（真实登录态 · 需 Chrome 扩展）</option>
-            </select>
           </div>
           <div id="bsk-status-panel" class="hidden" style="margin-top:10px;padding:12px 14px;border-radius:10px;border:1px solid var(--border);background:var(--bg-soft);">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
@@ -663,7 +655,7 @@
         <div class="section">
           <h2 data-i18n="setPortsTitle">本地服务端口配置</h2>
           <p class="sec-desc" data-i18n="setPortsDesc">如遇本机端口冲突可在此调整；修改端口后需重启服务生效。</p>
-          <div class="form-grid form-grid-4">
+          <div class="form-grid form-grid-3">
             <div class="field">
               <label for="cfg-port-fs">FS MCP</label>
               <input id="cfg-port-fs" type="number" min="1024" max="65535" value="18849">
@@ -673,12 +665,8 @@
               <input id="cfg-port-wb" type="number" min="1024" max="65535" value="18623">
             </div>
             <div class="field">
-              <label for="cfg-port-chrome-mcp">Chrome MCP</label>
+              <label for="cfg-port-chrome-mcp">BrowserSkill MCP</label>
               <input id="cfg-port-chrome-mcp" type="number" min="1024" max="65535" value="18619">
-            </div>
-            <div class="field">
-              <label for="cfg-port-chrome-cdp">Chrome CDP</label>
-              <input id="cfg-port-chrome-cdp" type="number" min="1024" max="65535" value="9222">
             </div>
           </div>
         </div>

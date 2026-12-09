@@ -19,7 +19,7 @@ let isZh = true;
 let toastTimer = null;
 let pollTimer = null;
 let pollIntervalMs = 2000;
-let lastEnv = { pwshOk: true, cloudflaredOk: true, sshOk: true, nodeOk: true };
+let lastEnv = { pwshOk: true, cloudflaredOk: true, sshOk: true, bskOk: true };
 let downloadingCf = false;
 let activeDepModalKey = "";
 
@@ -162,8 +162,8 @@ const I18N = {
     swDgDesc: "首次遇到 rm -rf、Remove-Item -Recurse、git reset --hard 自动拦截，10 分钟内原样重发才放行。",
     swCmdTitle: "AI Workbench 命令工作台与只读 Git",
     swCmdDesc: "允许在授权目录内执行 PowerShell 7 命令（Win32 Job Object 自动清理进程树）。",
-    swChromeTitle: "浏览器自动化（Chrome / BrowserSkill）",
-    swChromeDesc: "支持 Chrome DevTools（9222）或 BrowserSkill（需安装 bsk CLI 与 Chrome 扩展，复用真实登录态）。",
+    swChromeTitle: "浏览器自动化（BrowserSkill）",
+    swChromeDesc: "按需懒加载 BrowserSkill (bsk) 浏览器 MCP 后端（需安装 bsk CLI 与 Chrome / Edge 扩展，复用真实登录态）。",
     btnSaveRoots: "保存目录与守卫设置",
     logsTitle: "启动与隧道实时终端",
     btnCopyLogs: "复制日志",
@@ -331,8 +331,8 @@ const I18N = {
     swDgDesc: "Intercepts first rm -rf / Remove-Item -Recurse / git reset --hard; exact retry within 10 min runs once.",
     swCmdTitle: "AI Workbench & Read-Only Git",
     swCmdDesc: "Run PowerShell 7 commands supervised by Win32 Job Objects inside allowed roots.",
-    swChromeTitle: "Browser Automation (Chrome / BrowserSkill)",
-    swChromeDesc: "Supports Chrome DevTools (:9222) or BrowserSkill (requires bsk CLI & Chrome extension for logged-in sessions).",
+    swChromeTitle: "Browser Automation (BrowserSkill)",
+    swChromeDesc: "On-demand BrowserSkill (bsk) MCP backend (requires bsk CLI & Chrome/Edge extension for logged-in sessions).",
     btnSaveRoots: "Save Roots & Guards",
     logsTitle: "Startup & Tunnel Terminal",
     btnCopyLogs: "Copy Logs",
@@ -703,7 +703,6 @@ function applyEnvUi(env) {
   $("env-pwsh").classList.toggle("ok", env.pwshOk);
   $("env-cf").classList.toggle("ok", env.cloudflaredOk);
   $("env-ssh").classList.toggle("ok", env.sshOk);
-  $("env-node").classList.toggle("ok", env.nodeOk);
   if ($("env-bsk")) {
     const bskReady = lastBskProbe ? Boolean(lastBskProbe.ready) : Boolean(env.bskOk);
     $("env-bsk").classList.toggle("ok", bskReady);
@@ -722,14 +721,14 @@ function clearBskRetryTimers() {
 
 function scheduleBskStartupChecks() {
   clearBskRetryTimers();
-  if (($("cfg-chrome-backend")?.value || currentConfig?.gateway?.chromeBackend) !== "bsk") {
+  if (!($("chk-chrome")?.checked ?? currentConfig?.gateway?.enableChrome)) {
     return;
   }
   checkBskConnectivity(false);
   for (const delayMs of [2000, 5000]) {
     const tid = setTimeout(() => {
       if (
-        ($("cfg-chrome-backend")?.value || currentConfig?.gateway?.chromeBackend) === "bsk" &&
+        ($("chk-chrome")?.checked ?? currentConfig?.gateway?.enableChrome) &&
         !lastBskProbe?.ready
       ) {
         checkBskConnectivity(false);
@@ -743,8 +742,7 @@ function updateBskDashboardBanner() {
   const banner = $("bsk-missing-banner");
   if (!banner) return;
   const enabled = Boolean($("chk-chrome")?.checked);
-  const isBsk = ($("cfg-chrome-backend")?.value || currentConfig?.gateway?.chromeBackend) === "bsk";
-  const show = enabled && isBsk && lastBskProbe && !lastBskProbe.ready;
+  const show = enabled && lastBskProbe && !lastBskProbe.ready;
   banner.classList.toggle("hidden", !show);
   if (!show) return;
 
@@ -755,7 +753,7 @@ function updateBskDashboardBanner() {
       ? "未检测到 BrowserSkill (bsk.exe)，浏览器自动化暂不可用"
       : "BrowserSkill (bsk.exe) not installed";
     descEl.textContent = isZh
-      ? "当前已选择 BrowserSkill 后端，需先下载安装 bsk CLI (>= 0.6.0) 并在 Chrome/Edge 安装 BrowserSkill 扩展（详见 docs/setup-and-environment.md）。"
+      ? "当前已启用浏览器自动化（BrowserSkill），需先下载安装 bsk CLI (>= 0.6.0) 并在 Chrome/Edge 安装 BrowserSkill 扩展（详见 docs/setup-and-environment.md）。"
       : "Install bsk CLI (>= 0.6.0) and the BrowserSkill Chrome/Edge extension (see docs/setup-and-environment.md).";
   } else if (lastBskProbe.versionSkew) {
     titleEl.textContent = isZh
@@ -783,10 +781,9 @@ function updateBskDashboardBanner() {
 
 function updateBskPanelVisibility() {
   const panel = $("bsk-status-panel");
-  const sel = $("cfg-chrome-backend");
-  if (!panel || !sel) return;
-  const isBsk = sel.value === "bsk";
-  panel.classList.toggle("hidden", !isBsk);
+  if (!panel) return;
+  const enabled = Boolean($("chk-chrome")?.checked);
+  panel.classList.toggle("hidden", !enabled);
   updateBskDashboardBanner();
 }
 
@@ -873,7 +870,7 @@ async function checkBskConnectivity(manual = false) {
 function startBskAutoCheckLoop() {
   if (bskAutoCheckTimer) clearInterval(bskAutoCheckTimer);
   bskAutoCheckTimer = setInterval(() => {
-    if ($("cfg-chrome-backend")?.value === "bsk") {
+    if ($("chk-chrome")?.checked) {
       checkBskConnectivity(false);
     }
   }, 30000);
@@ -888,11 +885,10 @@ async function runRecheckEnv() {
     const depOkMap = {
       cf: env.cloudflaredOk,
       pwsh: env.pwshOk,
-      node: env.nodeOk,
       ssh: env.sshOk,
       bsk: lastBskProbe ? Boolean(lastBskProbe.ready) : Boolean(env.bskOk),
     };
-    if ($("cfg-chrome-backend")?.value === "bsk" || activeDepModalKey === "bsk") {
+    if ($("chk-chrome")?.checked || activeDepModalKey === "bsk") {
       await checkBskConnectivity(false);
       depOkMap.bsk = Boolean(lastBskProbe?.ready);
     }
@@ -952,15 +948,6 @@ function openDepModal(dep) {
       zhDesc: "AI Workbench 执行本机终端命令推荐使用 PowerShell 7（pwsh.exe）。可在终端执行以下命令一键安装：",
       enDesc: "Recommended for running local shell commands via AI Workbench. Install via terminal:",
       cmd: "winget install --id Microsoft.PowerShell -e",
-      canAutoDownload: false,
-    },
-    node: {
-      ok: lastEnv.nodeOk,
-      zhTitle: "Node.js（Chrome DevTools MCP Sidecar）",
-      enTitle: "Node.js (Chrome DevTools Sidecar)",
-      zhDesc: "启用浏览器自动化（Chrome Broker）时需要 Node.js / npx。若不使用浏览器控制可忽略；需要时可执行：",
-      enDesc: "Required only when Chrome DevTools MCP Sidecar is enabled. Install via terminal:",
-      cmd: "winget install --id OpenJS.NodeJS.LTS -e",
       canAutoDownload: false,
     },
     ssh: {
@@ -1643,10 +1630,7 @@ function applyConfigToUi(cfg) {
   $("chk-delete-guard").checked = cfg.guardsAndHooks?.enableDeleteGuard !== false;
   $("chk-commands").checked = cfg.gateway?.enableCommands !== false;
   $("chk-chrome").checked = Boolean(cfg.gateway?.enableChrome);
-  if ($("cfg-chrome-backend")) {
-    $("cfg-chrome-backend").value = cfg.gateway?.chromeBackend || "chromeDevtools";
-    updateBskPanelVisibility();
-  }
+  updateBskPanelVisibility();
   $("inp-approval-key").value = cfg.gateway?.approvalKey || "";
 
   // Retention & storage settings
@@ -1679,7 +1663,6 @@ function applyConfigToUi(cfg) {
   $("cfg-port-fs").value = String(lp.fsBearer ?? 18849);
   $("cfg-port-wb").value = String(lp.workbench ?? 18623);
   $("cfg-port-chrome-mcp").value = String(lp.chromeMcp ?? 18619);
-  $("cfg-port-chrome-cdp").value = String(lp.chromeCdp ?? 9222);
 
   // Vision backend
   $("cfg-vision-backend").value = cfg.guardsAndHooks?.visionBackend || "auto";
@@ -1717,7 +1700,6 @@ function collectConfigFromUi() {
       localPort: Number($("cfg-gw-port").value) || 18787,
       enableCommands: $("chk-commands").checked,
       enableChrome: $("chk-chrome").checked,
-      chromeBackend: $("cfg-chrome-backend")?.value || "chromeDevtools",
     },
     guardsAndHooks: {
       ...currentConfig.guardsAndHooks,
@@ -1731,7 +1713,6 @@ function collectConfigFromUi() {
       fsBearer: Number($("cfg-port-fs").value) || 18849,
       workbench: Number($("cfg-port-wb").value) || 18623,
       chromeMcp: Number($("cfg-port-chrome-mcp").value) || 18619,
-      chromeCdp: Number($("cfg-port-chrome-cdp").value) || 9222,
     },
     retention: collectRetentionFromUi(),
     ui: {
@@ -2207,18 +2188,16 @@ $("btn-dl-cf").addEventListener("click", runDownloadCloudflared);
 $("btn-dep-dl-cf").addEventListener("click", runDownloadCloudflared);
 $("btn-recheck-env").addEventListener("click", runRecheckEnv);
 $("btn-dep-recheck").addEventListener("click", runRecheckEnv);
-$("cfg-chrome-backend")?.addEventListener("change", () => {
-  setDirty(true);
-  updateBskPanelVisibility();
-  if ($("cfg-chrome-backend").value === "bsk") {
-    checkBskConnectivity(false);
-  }
-});
 $("btn-check-bsk")?.addEventListener("click", () => checkBskConnectivity(true));
 $("btn-bsk-install-guide")?.addEventListener("click", () => openDepModal("bsk"));
 $("btn-banner-bsk-check")?.addEventListener("click", () => checkBskConnectivity(true));
 $("btn-banner-bsk-guide")?.addEventListener("click", () => openDepModal("bsk"));
-$("chk-chrome")?.addEventListener("change", () => updateBskDashboardBanner());
+$("chk-chrome")?.addEventListener("change", () => {
+  updateBskPanelVisibility();
+  if ($("chk-chrome").checked) {
+    checkBskConnectivity(false);
+  }
+});
 $("btn-copy-cf-cmd").addEventListener("click", async () => {
   await navigator.clipboard.writeText("winget install --id Cloudflare.cloudflared -e");
   toast(t("toastCopied"));
@@ -2367,7 +2346,7 @@ $("btn-stop").addEventListener("click", async () => {
     const st = await invoke("stop_services");
     showAlert("");
     applyStatus(st);
-    if (($("cfg-chrome-backend")?.value || currentConfig?.gateway?.chromeBackend) === "bsk") {
+    if ($("chk-chrome")?.checked ?? currentConfig?.gateway?.enableChrome) {
       checkBskConnectivity(false);
     }
     toast(t("toastStopped"));
@@ -2405,7 +2384,7 @@ async function init() {
     applyConfigToUi(cfg);
     await refreshLive();
     restartPollTimer(pollIntervalMs);
-    if (cfg?.gateway?.chromeBackend === "bsk") {
+    if (cfg?.gateway?.enableChrome) {
       scheduleBskStartupChecks();
     }
     startBskAutoCheckLoop();

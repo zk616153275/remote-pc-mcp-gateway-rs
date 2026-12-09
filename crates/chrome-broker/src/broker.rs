@@ -9,7 +9,7 @@ use rpc_mcp_core::audit::{full_target, summarize_target, AuditLog, AuditMeta};
 use rpc_mcp_core::browser_policy::{
     public_browser_tool_name, resolve_bsk_bin, validate_browser_tool_paths_fs,
 };
-use rpc_mcp_core::config::{BskConfig, ChromeBackendKind};
+use rpc_mcp_core::config::BskConfig;
 use rpc_mcp_core::path_guard::AllowedRoots;
 use rpc_mcp_core::{constant_time_eq, extract_bearer_token, ChildJobGuard};
 use serde_json::{json, Value};
@@ -73,7 +73,6 @@ pub struct ChromeBrokerConfig {
     pub host: String,
     pub port: u16,
     pub bearer_token: Option<String>,
-    pub backend: ChromeBackendKind,
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -89,7 +88,6 @@ impl std::fmt::Debug for ChromeBrokerConfig {
         f.debug_struct("ChromeBrokerConfig")
             .field("host", &self.host)
             .field("port", &self.port)
-            .field("backend", &self.backend)
             .field("command", &self.command)
             .field("args", &self.args)
             .field("timeout_ms", &self.timeout_ms)
@@ -98,35 +96,6 @@ impl std::fmt::Debug for ChromeBrokerConfig {
 }
 
 impl ChromeBrokerConfig {
-    /// Default configuration supervising upstream `chrome-devtools-mcp@latest` (1.14+)
-    /// connected to a shared local Chrome debugging endpoint.
-    pub fn default_npx(port: u16, cdp_port: u16) -> Self {
-        let cmd = if cfg!(windows) {
-            "npx.cmd".to_string()
-        } else {
-            "npx".to_string()
-        };
-        Self {
-            host: "127.0.0.1".into(),
-            port,
-            bearer_token: None,
-            backend: ChromeBackendKind::ChromeDevtools,
-            command: cmd,
-            args: vec![
-                "-y".into(),
-                "chrome-devtools-mcp@latest".into(),
-                "--browserUrl".into(),
-                format!("http://127.0.0.1:{cdp_port}"),
-            ],
-            env: Vec::new(),
-            timeout_ms: 120_000,
-            audit_log: None,
-            allowed_roots: None,
-            bsk: None,
-            bsk_daemon: None,
-        }
-    }
-
     /// Configuration supervising local BrowserSkill (`bsk mcp`) with `BSK_AUTO_START=0`.
     pub fn default_bsk(port: u16, bsk: &BskConfig) -> Self {
         let bin = resolve_bsk_bin(&bsk.bin);
@@ -150,7 +119,6 @@ impl ChromeBrokerConfig {
             host: "127.0.0.1".into(),
             port,
             bearer_token: None,
-            backend: ChromeBackendKind::Bsk,
             command: bin,
             args: vec!["mcp".into()],
             env,
@@ -237,8 +205,7 @@ impl SidecarBackend {
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
-                "failed to spawn browser sidecar ({}): {}",
-                self.cfg.backend.as_str(),
+                "failed to spawn browser sidecar (bsk): {}",
                 self.cfg.command
             )
         })?;
@@ -348,10 +315,7 @@ impl SidecarBackend {
         }
 
         let gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        info!(
-            "Browser MCP sidecar started and initialized (backend={}, generation={gen})",
-            self.cfg.backend.as_str()
-        );
+        info!("Browser MCP sidecar started and initialized (backend=bsk, generation={gen})");
 
         *guard = Some(RunningSidecar {
             child,
@@ -406,10 +370,8 @@ impl SidecarBackend {
     }
 
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        if self.cfg.backend == ChromeBackendKind::Bsk {
-            if let Some(ref sup) = self.cfg.bsk_daemon {
-                sup.ensure_running().await;
-            }
+        if let Some(ref sup) = self.cfg.bsk_daemon {
+            sup.ensure_running().await;
         }
         let (stdin, pending) = self.ensure_started().await?;
         let res = self
@@ -592,27 +554,19 @@ fn summarize_browser_target(raw_name: &str, args: &Value) -> String {
 }
 
 async fn healthz(State(state): State<Arc<BrokerState>>) -> impl IntoResponse {
-    if state.cfg.backend == ChromeBackendKind::Bsk {
-        let probe = if let Some(ref sup) = state.cfg.bsk_daemon {
-            sup.probe().await
-        } else if let Some(ref bsk_cfg) = state.cfg.bsk {
-            probe_bsk_status(bsk_cfg, false).await
-        } else {
-            probe_bsk_status(&BskConfig::default(), false).await
-        };
-        return Json(json!({
-            "ok": true,
-            "service": "rpc-mcp-chrome-broker",
-            "backend": state.cfg.backend.as_str(),
-            "generation": state.backend.generation(),
-            "bsk": probe
-        }));
-    }
+    let probe = if let Some(ref sup) = state.cfg.bsk_daemon {
+        sup.probe().await
+    } else if let Some(ref bsk_cfg) = state.cfg.bsk {
+        probe_bsk_status(bsk_cfg, false).await
+    } else {
+        probe_bsk_status(&BskConfig::default(), false).await
+    };
     Json(json!({
         "ok": true,
         "service": "rpc-mcp-chrome-broker",
-        "backend": state.cfg.backend.as_str(),
-        "generation": state.backend.generation()
+        "backend": "bsk",
+        "generation": state.backend.generation(),
+        "bsk": probe
     }))
 }
 
@@ -665,16 +619,7 @@ async fn mcp_post(
         }
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => match state.backend.rpc("tools/list", json!({})).await {
-            Ok(mut res) => {
-                if state.cfg.backend == ChromeBackendKind::ChromeDevtools {
-                    if let Some(arr) = res.get_mut("tools").and_then(Value::as_array_mut) {
-                        arr.retain(|t| {
-                            t.get("name").and_then(Value::as_str) != Some("select_page")
-                        });
-                    }
-                }
-                json!({ "jsonrpc": "2.0", "id": id, "result": res })
-            }
+            Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
             Err(e) => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -689,51 +634,40 @@ async fn mcp_post(
                 .unwrap_or("unknown")
                 .to_string();
 
-            if state.cfg.backend == ChromeBackendKind::ChromeDevtools && raw_name == "select_page" {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "isError": true,
-                        "content": [{ "type": "text", "text": "select_page is disabled in shared-browser mode; pass an explicit pageId to each tool." }]
-                    }
-                })
-            } else {
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
 
-                // 1. Unified AllowedRoots file path validation (both chrome-devtools & bsk)
-                if let Some(ref roots) = state.cfg.allowed_roots {
-                    if let Err(e) = validate_browser_tool_paths_fs(&raw_name, &args, roots) {
-                        return (
-                            StatusCode::OK,
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "isError": true,
-                                    "content": [{ "type": "text", "text": e }]
-                                }
-                            })),
-                        )
-                            .into_response();
-                    }
+            // 1. Unified AllowedRoots file path validation
+            if let Some(ref roots) = state.cfg.allowed_roots {
+                if let Err(e) = validate_browser_tool_paths_fs(&raw_name, &args, roots) {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": e }]
+                            }
+                        })),
+                    )
+                        .into_response();
                 }
+            }
 
-                // 1b. Strict version skew enforcement (when configured for bsk backend)
-                if state.cfg.backend == ChromeBackendKind::Bsk
-                    && state
-                        .cfg
-                        .bsk
-                        .as_ref()
-                        .is_some_and(|b| b.strict_version_check)
-                {
-                    if let Some(ref sup) = state.cfg.bsk_daemon {
-                        let probe = sup.cached_probe().await;
-                        if probe.version_skew {
-                            return (
+            // 1b. Strict version skew enforcement (when configured for bsk)
+            if state
+                .cfg
+                .bsk
+                .as_ref()
+                .is_some_and(|b| b.strict_version_check)
+            {
+                if let Some(ref sup) = state.cfg.bsk_daemon {
+                    let probe = sup.cached_probe().await;
+                    if probe.version_skew {
+                        return (
                                 StatusCode::OK,
                                 Json(json!({
                                     "jsonrpc": "2.0",
@@ -748,66 +682,63 @@ async fn mcp_post(
                                 })),
                             )
                                 .into_response();
-                        }
                     }
                 }
+            }
 
-                let meta = AuditMeta::from_header_values(
-                    headers.get("x-mcp-platform").and_then(|v| v.to_str().ok()),
-                    headers.get("x-mcp-owner").and_then(|v| v.to_str().ok()),
-                    headers.get("x-mcp-tool").and_then(|v| v.to_str().ok()),
-                );
-                let owner = normalize_owner(&meta.owner);
+            let meta = AuditMeta::from_header_values(
+                headers.get("x-mcp-platform").and_then(|v| v.to_str().ok()),
+                headers.get("x-mcp-owner").and_then(|v| v.to_str().ok()),
+                headers.get("x-mcp-tool").and_then(|v| v.to_str().ok()),
+            );
+            let owner = normalize_owner(&meta.owner);
 
-                // 2. Multi-tenant bsk session ownership check & native caller scope injection
-                let bsk_action = args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                let req_session_id = args
-                    .get("session")
-                    .or_else(|| args.get("session_id"))
-                    .or_else(|| args.get("sessionId"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
+            // 2. Multi-tenant bsk session ownership check & native caller scope injection
+            let bsk_action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let req_session_id = args
+                .get("session")
+                .or_else(|| args.get("session_id"))
+                .or_else(|| args.get("sessionId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
 
-                let mut params = params;
-                if state.cfg.backend == ChromeBackendKind::Bsk {
-                    // Enforce bsk 0.6+ native caller scope isolation (`caller_scope` on bsk_tabs, `scope` elsewhere)
-                    if let Some(arg_map) =
-                        params.get_mut("arguments").and_then(Value::as_object_mut)
-                    {
-                        let scope_key = if raw_name == "bsk_tabs" {
-                            "caller_scope"
-                        } else {
-                            "scope"
-                        };
-                        arg_map.insert(scope_key.to_string(), json!(owner));
-                    }
+            let mut params = params;
+            // Enforce bsk 0.6+ native caller scope isolation (`caller_scope` on bsk_tabs, `scope` elsewhere)
+            if let Some(arg_map) = params.get_mut("arguments").and_then(Value::as_object_mut) {
+                let scope_key = if raw_name == "bsk_tabs" {
+                    "caller_scope"
+                } else {
+                    "scope"
+                };
+                arg_map.insert(scope_key.to_string(), json!(owner));
+            }
 
-                    // Prevent cross-tenant `bsk_session(action="stop", all=true)` or array bypass.
-                    // Omitting `session` (with `all` unset/false) is allowed and safely scoped to `owner`.
-                    if raw_name == "bsk_session" && bsk_action == "stop" {
-                        let stop_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-                        let array_ids: Vec<String> = args
-                            .get("session_ids")
-                            .or_else(|| args.get("sessionIds"))
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(String::from)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if stop_all {
-                            return (
+            // Prevent cross-tenant `bsk_session(action="stop", all=true)` or array bypass.
+            // Omitting `session` (with `all` unset/false) is allowed and safely scoped to `owner`.
+            if raw_name == "bsk_session" && bsk_action == "stop" {
+                let stop_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+                let array_ids: Vec<String> = args
+                    .get("session_ids")
+                    .or_else(|| args.get("sessionIds"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if stop_all {
+                    return (
                                 StatusCode::OK,
                                 Json(json!({
                                     "jsonrpc": "2.0",
@@ -819,14 +750,14 @@ async fn mcp_post(
                                 })),
                             )
                                 .into_response();
-                        }
-                        if !array_ids.is_empty() {
-                            let guard = state.sessions.lock().await;
-                            for sid in &array_ids {
-                                match guard.get(sid) {
-                                    Some(rec) if rec.owner == owner => {}
-                                    _ => {
-                                        return (
+                }
+                if !array_ids.is_empty() {
+                    let guard = state.sessions.lock().await;
+                    for sid in &array_ids {
+                        match guard.get(sid) {
+                            Some(rec) if rec.owner == owner => {}
+                            _ => {
+                                return (
                                             StatusCode::OK,
                                             Json(json!({
                                                 "jsonrpc": "2.0",
@@ -838,20 +769,20 @@ async fn mcp_post(
                                             })),
                                         )
                                             .into_response();
-                                    }
-                                }
                             }
                         }
                     }
+                }
+            }
 
-                    if let Some(ref sid) = req_session_id {
-                        let mut guard = state.sessions.lock().await;
-                        match guard.get_mut(sid) {
-                            Some(rec) if rec.owner == owner => {
-                                rec.last_used_at = Instant::now();
-                            }
-                            Some(_) => {
-                                return (
+            if let Some(ref sid) = req_session_id {
+                let mut guard = state.sessions.lock().await;
+                match guard.get_mut(sid) {
+                    Some(rec) if rec.owner == owner => {
+                        rec.last_used_at = Instant::now();
+                    }
+                    Some(_) => {
+                        return (
                                     StatusCode::OK,
                                     Json(json!({
                                         "jsonrpc": "2.0",
@@ -863,9 +794,9 @@ async fn mcp_post(
                                     })),
                                 )
                                     .into_response();
-                            }
-                            None => {
-                                return (
+                    }
+                    None => {
+                        return (
                                     StatusCode::OK,
                                     Json(json!({
                                         "jsonrpc": "2.0",
@@ -877,84 +808,77 @@ async fn mcp_post(
                                     })),
                                 )
                                     .into_response();
-                            }
-                        }
                     }
                 }
+            }
 
-                let tool_name = meta
-                    .tool_override
-                    .unwrap_or_else(|| public_browser_tool_name(&raw_name));
-                let target = summarize_browser_target(&raw_name, &args);
-                let full = full_target(&args);
-                state.audit.record(
-                    "tool_call",
-                    json!({
-                        "tool": tool_name,
-                        "lane": "chrome",
-                        "owner": meta.owner,
-                        "platform": meta.platform,
-                        "target": target,
-                        "fullTarget": full,
-                        "source": "local-chrome"
-                    }),
-                );
+            let tool_name = meta
+                .tool_override
+                .unwrap_or_else(|| public_browser_tool_name(&raw_name));
+            let target = summarize_browser_target(&raw_name, &args);
+            let full = full_target(&args);
+            state.audit.record(
+                "tool_call",
+                json!({
+                    "tool": tool_name,
+                    "lane": "chrome",
+                    "owner": meta.owner,
+                    "platform": meta.platform,
+                    "target": target,
+                    "fullTarget": full,
+                    "source": "local-chrome"
+                }),
+            );
 
-                match state.backend.rpc("tools/call", params).await {
-                    Ok(res) => {
-                        let final_res = if state.cfg.backend == ChromeBackendKind::Bsk {
-                            let is_err =
-                                res.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                            if !is_err && raw_name == "bsk_session" && bsk_action == "start" {
-                                if let Some(sid) = extract_created_session_id(&res) {
-                                    state.sessions.lock().await.insert(
-                                        sid,
-                                        SessionRecord {
-                                            owner: owner.clone(),
-                                            last_used_at: Instant::now(),
-                                        },
-                                    );
-                                }
-                                res
-                            } else if !is_err && raw_name == "bsk_session" && bsk_action == "stop" {
-                                if let Some(ref sid) = req_session_id {
-                                    state.sessions.lock().await.remove(sid);
-                                }
-                                res
-                            } else if raw_name == "bsk_session" && bsk_action == "list" {
-                                let guard = state.sessions.lock().await;
-                                filter_session_list_result(res, &owner, &guard)
-                            } else {
-                                res
-                            }
-                        } else {
-                            res
-                        };
-                        json!({ "jsonrpc": "2.0", "id": id, "result": final_res })
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if state.cfg.backend == ChromeBackendKind::Bsk && msg.contains("timed out")
-                        {
-                            if let Some(sid) = req_session_id {
-                                state.sessions.lock().await.remove(&sid);
-                                if let Some(ref sup) = state.cfg.bsk_daemon {
-                                    let sup = Arc::clone(sup);
-                                    tokio::spawn(async move {
-                                        sup.stop_session(&sid).await;
-                                    });
-                                }
+            match state.backend.rpc("tools/call", params).await {
+                Ok(res) => {
+                    let is_err = res.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    let final_res = if !is_err && raw_name == "bsk_session" && bsk_action == "start"
+                    {
+                        if let Some(sid) = extract_created_session_id(&res) {
+                            state.sessions.lock().await.insert(
+                                sid,
+                                SessionRecord {
+                                    owner: owner.clone(),
+                                    last_used_at: Instant::now(),
+                                },
+                            );
+                        }
+                        res
+                    } else if !is_err && raw_name == "bsk_session" && bsk_action == "stop" {
+                        if let Some(ref sid) = req_session_id {
+                            state.sessions.lock().await.remove(sid);
+                        }
+                        res
+                    } else if raw_name == "bsk_session" && bsk_action == "list" {
+                        let guard = state.sessions.lock().await;
+                        filter_session_list_result(res, &owner, &guard)
+                    } else {
+                        res
+                    };
+                    json!({ "jsonrpc": "2.0", "id": id, "result": final_res })
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("timed out") {
+                        if let Some(sid) = req_session_id {
+                            state.sessions.lock().await.remove(&sid);
+                            if let Some(ref sup) = state.cfg.bsk_daemon {
+                                let sup = Arc::clone(sup);
+                                tokio::spawn(async move {
+                                    sup.stop_session(&sid).await;
+                                });
                             }
                         }
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "isError": true,
-                                "content": [{ "type": "text", "text": msg }]
-                            }
-                        })
                     }
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": msg }]
+                        }
+                    })
                 }
             }
         }

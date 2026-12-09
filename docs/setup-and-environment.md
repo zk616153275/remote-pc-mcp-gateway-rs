@@ -16,9 +16,8 @@
    - 在 **「目录与守卫」** 中添加至少一个允许 AI 访问的工作区目录（禁止盘符根目录和用户主目录）；
    - 若使用默认的 Cloudflare 隧道模式，点击界面提示中的 **「一键下载 cloudflared」**（自动落盘至 `tools\cloudflared.exe`）；
    - 如需执行终端命令，确保已安装 PowerShell 7（`winget install --id Microsoft.PowerShell -e`）。
-4. **（可选）启用浏览器自动化**：
-   - **推荐（BrowserSkill 真实登录态）**：先按第 3.2 节安装 `bsk.exe`（>= 0.6.0）与 Chrome/Edge BrowserSkill 扩展，再在 GUI「目录与守卫」中把浏览器后端切换为 `BrowserSkill (bsk) MCP` 并保存；
-   - **或默认（Chrome DevTools）**：安装 Node.js LTS 并按第 3.1 节启动带 `--remote-debugging-port=9222` 的独立 Chrome。
+4. **（可选）启用浏览器自动化（BrowserSkill）**：
+   - 按第 3 节安装 `bsk.exe`（>= 0.6.0）与 Chrome/Edge BrowserSkill 扩展，并在 GUI「目录与守卫」中开启 **「浏览器自动化（BrowserSkill）」** 并保存（全程无需 Node.js，也无需开启 `:9222` 远程调试端口）。
 5. **启动服务并绑定 AI**：点击右上角 **「启动服务」**，等待顶部状态与 BrowserSkill 连通性自动变绿，复制首页的 **`MCP Server URL`** 与 **`Owner Approval Key`**，填入 ChatGPT 或 Google Gemini 的自定义 MCP 连接即可。
 
 ---
@@ -33,11 +32,10 @@
 | **Git (`git.exe`)** | Git 工具必需 | 只读 Git 检视工具 | `git --version` | `winget install --id Git.Git -e` |
 | **Cloudflared (`cloudflared.exe`)** | Cloudflare 模式必需 | `cloudflare-quick` / `cloudflare-named` | `cloudflared --version` | GUI 一键下载至 `tools/cloudflared.exe`，或 `winget install --id Cloudflare.cloudflared -e` |
 | **OpenSSH Client (`ssh.exe`)** | VPS 模式必需 | `connectionMode: "vps"` | `ssh -V` | `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0` |
-| **Node.js LTS (`node`/`npx`)** | `chromeDevtools` 后端必需 | `chromeBackend: "chromeDevtools"` | `node -v` (>= 18) | `winget install --id OpenJS.NodeJS.LTS -e` |
-| **BrowserSkill CLI (`bsk.exe`)** | **`bsk` 后端必需** | `chromeBackend: "bsk"` | **`bsk --version` (>= 0.6.0，协议 2.0)** | 见第 3.2 节（独立下载安装，**未打包在 Release 中**） |
-| **BrowserSkill Chrome/Edge 扩展** | **`bsk` 后端必需** | `chromeBackend: "bsk"` | **扩展版本 >= 0.6.0（协议 2.0）** | 见第 3.2 节（需在浏览器中手动安装启用） |
+| **BrowserSkill CLI (`bsk.exe`)** | **浏览器自动化必需** | `enableChrome: true` | **`bsk --version` (>= 0.6.0，协议 2.0)** | 见第 3 节（独立下载安装，**未打包在 Release 中**） |
+| **BrowserSkill Chrome/Edge 扩展** | **浏览器自动化必需** | `enableChrome: true` | **扩展版本 >= 0.6.0（协议 2.0）** | 见第 3 节（需在浏览器中手动安装启用） |
 
-> **说明**：如果不需要浏览器自动化（`enableChrome: false`），或者仅使用默认的 `chromeDevtools` 后端，则**不需要**安装 `bsk.exe` 或 BrowserSkill 浏览器扩展。
+> **说明**：本项目全栈纯 Rust 实现，**不再依赖 Node.js**。如果不需要浏览器自动化（`enableChrome: false`），则无需安装 `bsk.exe` 或 BrowserSkill 浏览器扩展。
 
 ---
 
@@ -51,56 +49,36 @@
    - `allowedRoots`：至少配置一个合法工作区目录（例如 `["D:\\trading-AI"]`）。**禁止**配置盘符根目录（如 `C:\`）或用户主目录（如 `C:\Users\xxx`），会被 `AllowedRoots` 路径守卫拒绝。
    - `connectionMode`：可选 `"cloudflare-quick"`、`"cloudflare-named"`、`"vps"`、`"local"`。
    - `gateway.secret` / `oauthSigningKey` / `approvalKey` / `tokens.*`：留空或保留 `"GENERATE_ON_FIRST_RUN"`，首次通过 GUI 保存或启动时会自动生成随机密钥。
-3. 浏览器后端配置字段：
+3. 浏览器自动化配置字段（BrowserSkill）：
    ```json
    {
      "gateway": {
        "mode": "readwrite",
        "enableCommands": true,
-       "enableChrome": true,
-       "chromeBackend": "bsk"
+       "enableChrome": true
      },
      "bsk": {
        "bin": "bsk",
        "home": "",
-       "daemonIdleSecs": 600,
+       "daemonIdleSecs": 0,
        "sessionIdleSecs": 300,
        "strictVersionCheck": false
      }
    }
    ```
-   - `gateway.chromeBackend`：`"chromeDevtools"`（默认）或 `"bsk"`。
    - `bsk.bin`：默认 `"bsk"`，程序会依次查找 `PATH` 以及 `%USERPROFILE%\.local\bin\bsk.exe`；也可填绝对路径。
+   - `bsk.daemonIdleSecs`：默认 `0`（随网关常驻，不因空闲自动退出）。
    - `bsk.strictVersionCheck`：设为 `true` 时，若检测到 CLI/daemon 与浏览器扩展协议版本不匹配（`version_skew=true`），将直接拒绝浏览器工具调用。
 
 ---
 
-## 3. 浏览器自动化后端安装指引（二选一）
+## 3. 浏览器自动化安装指引（BrowserSkill `bsk`）
 
-### 3.1 方案一：`chromeDevtools`（默认，标准 CDP）
+适用场景：有交互式桌面的 Windows PC，直接复用主浏览器真实登录态，免开 `9222` CDP 端口且无需 Node.js。
 
-适用场景：无人值守、无需复用主浏览器登录态、或连接独立测试 Chrome。
+启用浏览器自动化**必须同时完成以下两步**（`bsk.exe` 二进制与浏览器扩展均需用户或 AI 另行安装）：
 
-1. 安装 Node.js LTS（确保 `npx.cmd` 在 `PATH` 中）：
-   ```powershell
-   winget install --id OpenJS.NodeJS.LTS -e
-   ```
-2. 启动带 `9222` 调试端口的独立 Chrome 窗口（Chrome 136+ 禁止对默认 User Data 目录开启远程调试，必须指定独立 `--user-data-dir`）：
-   ```powershell
-   & "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="$env:LOCALAPPDATA\Google\Chrome\MCP-Profile"
-   ```
-3. 验证端口已监听：
-   ```powershell
-   Invoke-RestMethod http://127.0.0.1:9222/json/version
-   ```
-
-### 3.2 方案二：`bsk`（BrowserSkill，推荐日常桌面使用）
-
-适用场景：有交互式桌面的 Windows PC，需要直接复用主浏览器真实登录态且免开 `9222` CDP 端口。
-
-使用 `bsk` 后端**必须同时完成以下两步**（`bsk.exe` 二进制与浏览器扩展均需用户或 AI 另行安装）：
-
-#### 第一步：安装 / 升级 `bsk` CLI 二进制（>= 0.6.0，协议 2.0）
+### 第一步：安装 / 升级 `bsk` CLI 二进制（>= 0.6.0，协议 2.0）
 
 - 项目主页与官方安装方式：`https://github.com/Tencent/BrowserSkill`
 - 推荐安装位置：加入系统 `PATH`，或放到 `%USERPROFILE%\.local\bin\bsk.exe`（本程序自动识别该路径）。
@@ -111,11 +89,11 @@
   ```
   确认输出版本 `>= 0.6.0`。
 
-#### 第二步：在 Chrome / Edge 中安装并启用 BrowserSkill 插件
+### 第二步：在 Chrome / Edge 中安装并启用 BrowserSkill 插件
 
 1. 在 Chrome Web Store / Edge Add-ons 或 `https://github.com/Tencent/BrowserSkill` 获取并安装 **BrowserSkill** 扩展（版本需与 CLI 协议对齐，0.6.0+ / protocol 2.0）。
 2. 在浏览器右上角扩展栏启用 BrowserSkill 开关（默认本机端口 `ws://127.0.0.1:52800`）。
-3. 在 `config/config.local.json`（或 GUI「目录与守卫」面板）中将浏览器后端切到 `bsk`，保存并**重启服务**。
+3. 在 `config/config.local.json`（或 GUI「目录与守卫」面板）中开启浏览器自动化（`enableChrome: true`），保存并**重启服务**。
    - `rpc-mcp up` 与 `rpc-mcp-gui` 会自动以 `ChildJobGuard` 前台托管 `bsk daemon start --foreground`，并给 `bsk mcp` 注入 `BSK_AUTO_START=0`。
 4. 验证连通性：
    - **GUI 内检查**：打开桌面端「运行面板」或「目录与守卫」，程序会**自动检测**并在未安装/未连接时弹出提示横幅，也可随时点击 **「立即检测连通性」** 手动检查。
