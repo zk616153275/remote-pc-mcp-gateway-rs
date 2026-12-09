@@ -6,12 +6,14 @@ use std::process::{Command, ExitCode};
 
 struct TargetSpec {
     exe_stem: &'static str,
+    sidecar_dlls: &'static [&'static str],
     cargo_args: &'static [&'static str],
     restart_hint: &'static str,
 }
 
 const GUI_SPEC: TargetSpec = TargetSpec {
     exe_stem: "rpc-mcp-gui",
+    sidecar_dlls: &["WebView2Loader"],
     cargo_args: &["-p", "rpc-mcp-gui"],
     restart_hint:
         "请右键右下角托盘图标 -> 点击「重启程序（加载最新版） / Restart App」切换到新版 GUI。",
@@ -19,6 +21,7 @@ const GUI_SPEC: TargetSpec = TargetSpec {
 
 const AGENT_SPEC: TargetSpec = TargetSpec {
     exe_stem: "rpc-mcp",
+    sidecar_dlls: &[],
     cargo_args: &["-p", "rpc-mcp"],
     restart_hint: "如需切换后台服务到新版 rpc-mcp，请重新运行 Start-Agent.ps1。",
 };
@@ -56,19 +59,25 @@ fn target_dir(root: &Path, release: bool, target_triple: Option<&str>) -> PathBu
     base.join(if release { "release" } else { "debug" })
 }
 
-fn is_old_backup_for(file_name: &str, stem: &str) -> bool {
-    let legacy = format!("{stem}.old.exe");
+fn is_old_backup_for_ext(file_name: &str, stem: &str, ext: &str) -> bool {
+    let suffix = format!(".old.{ext}");
+    let legacy = format!("{stem}{suffix}");
     if file_name.eq_ignore_ascii_case(&legacy) {
         return true;
     }
     let prefix = format!("{stem}.");
-    file_name.len() > prefix.len() + ".old.exe".len()
+    file_name.len() > prefix.len() + suffix.len()
         && file_name[..prefix.len()].eq_ignore_ascii_case(&prefix)
-        && file_name[file_name.len() - ".old.exe".len()..].eq_ignore_ascii_case(".old.exe")
+        && file_name[file_name.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
 }
 
-/// Best-effort cleanup of historical `*.old.exe` binaries whose processes have already exited.
-fn cleanup_old_backups(dir: &Path, stem: &str) {
+#[cfg(test)]
+fn is_old_backup_for(file_name: &str, stem: &str) -> bool {
+    is_old_backup_for_ext(file_name, stem, "exe")
+}
+
+/// Best-effort cleanup of historical `*.old.<ext>` binaries whose processes have already exited.
+fn cleanup_old_backups(dir: &Path, stem: &str, ext: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -82,7 +91,7 @@ fn cleanup_old_backups(dir: &Path, stem: &str) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !is_old_backup_for(name, stem) {
+        if !is_old_backup_for_ext(name, stem, ext) {
             continue;
         }
         match fs::remove_file(&path) {
@@ -91,36 +100,36 @@ fn cleanup_old_backups(dir: &Path, stem: &str) {
         }
     }
     if cleaned > 0 {
-        println!("[xtask] 已清理 {cleaned} 个已释放的历史 {stem}.*.old.exe 文件");
+        println!("[xtask] 已清理 {cleaned} 个已释放的历史 {stem}.*.old.{ext} 文件");
     }
     if still_locked > 0 {
         println!(
-            "[xtask] 保留 {still_locked} 个仍在运行中的 {stem}.*.old.exe（旧进程或 job-runner 退出后会自动清理）"
+            "[xtask] 保留 {still_locked} 个仍在运行中的 {stem}.*.old.{ext}（旧进程或 job-runner 退出后会自动清理）"
         );
     }
 }
 
-/// Checks whether an existing `.exe` is currently locked by a running process on Windows.
-fn is_exe_locked(exe_path: &Path) -> bool {
-    if !exe_path.is_file() {
+/// Checks whether an existing binary/DLL is currently locked by a running process on Windows.
+fn is_file_locked(path: &Path) -> bool {
+    if !path.is_file() {
         return false;
     }
-    OpenOptions::new().write(true).open(exe_path).is_err()
+    OpenOptions::new().write(true).open(path).is_err()
 }
 
-fn next_backup_path(dir: &Path, stem: &str) -> PathBuf {
+fn next_backup_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let first = dir.join(format!("{stem}.{stamp}.old.exe"));
+    let first = dir.join(format!("{stem}.{stamp}.old.{ext}"));
     if !first.exists() {
         return first;
     }
     for seq in 1..1000 {
-        let candidate = dir.join(format!("{stem}.{stamp}-{seq}.old.exe"));
+        let candidate = dir.join(format!("{stem}.{stamp}-{seq}.old.{ext}"));
         if !candidate.exists() {
             return candidate;
         }
     }
-    dir.join(format!("{stem}.{stamp}-overflow.old.exe"))
+    dir.join(format!("{stem}.{stamp}-overflow.old.{ext}"))
 }
 
 struct RotationRecord {
@@ -128,33 +137,37 @@ struct RotationRecord {
     backup: PathBuf,
 }
 
-fn prepare_binary_for_build(dir: &Path, stem: &str) -> Result<Option<RotationRecord>, String> {
-    cleanup_old_backups(dir, stem);
+fn prepare_file_for_build(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> Result<Option<RotationRecord>, String> {
+    cleanup_old_backups(dir, stem, ext);
 
-    let exe_path = dir.join(format!("{stem}.exe"));
-    if !exe_path.is_file() {
+    let file_path = dir.join(format!("{stem}.{ext}"));
+    if !file_path.is_file() {
         return Ok(None);
     }
 
-    if !is_exe_locked(&exe_path) {
+    if !is_file_locked(&file_path) {
         return Ok(None);
     }
 
-    let backup = next_backup_path(dir, stem);
-    fs::rename(&exe_path, &backup).map_err(|e| {
+    let backup = next_backup_path(dir, stem, ext);
+    fs::rename(&file_path, &backup).map_err(|e| {
         format!(
             "无法重命名正在运行的 {} -> {}: {e}",
-            exe_path.display(),
+            file_path.display(),
             backup.display()
         )
     })?;
     println!(
         "[xtask] 检测到 {} 正在运行，已重命名为 {} 以释放覆盖锁",
-        exe_path.file_name().unwrap_or_default().to_string_lossy(),
+        file_path.file_name().unwrap_or_default().to_string_lossy(),
         backup.file_name().unwrap_or_default().to_string_lossy()
     );
     Ok(Some(RotationRecord {
-        original: exe_path,
+        original: file_path,
         backup,
     }))
 }
@@ -187,10 +200,10 @@ fn run_build(specs: &[TargetSpec], release: bool, extra_args: &[String]) -> Exit
     let triple = extract_target_triple(extra_args);
     let out_dir = target_dir(&root, release, triple);
 
-    let mut rotations: Vec<(&TargetSpec, RotationRecord)> = Vec::new();
+    let mut rotations: Vec<(Option<&TargetSpec>, RotationRecord)> = Vec::new();
     for spec in specs {
-        match prepare_binary_for_build(&out_dir, spec.exe_stem) {
-            Ok(Some(rec)) => rotations.push((spec, rec)),
+        match prepare_file_for_build(&out_dir, spec.exe_stem, "exe") {
+            Ok(Some(rec)) => rotations.push((Some(spec), rec)),
             Ok(None) => {}
             Err(e) => {
                 eprintln!("[xtask] 错误: {e}");
@@ -198,6 +211,19 @@ fn run_build(specs: &[TargetSpec], release: bool, extra_args: &[String]) -> Exit
                     restore_if_build_failed(prev);
                 }
                 return ExitCode::from(1);
+            }
+        }
+        for dll in spec.sidecar_dlls {
+            match prepare_file_for_build(&out_dir, dll, "dll") {
+                Ok(Some(rec)) => rotations.push((None, rec)),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[xtask] 错误: {e}");
+                    for (_, prev) in &rotations {
+                        restore_if_build_failed(prev);
+                    }
+                    return ExitCode::from(1);
+                }
             }
         }
     }
@@ -247,8 +273,26 @@ fn run_build(specs: &[TargetSpec], release: bool, extra_args: &[String]) -> Exit
     }
 
     println!("[xtask] 编译完成！");
-    for (spec, _) in &rotations {
-        println!("[xtask] {}", spec.restart_hint);
+    for (spec_opt, rec) in &rotations {
+        if let Some(spec) = spec_opt {
+            println!("[xtask] {}", spec.restart_hint);
+        } else if !rec.original.exists() && rec.backup.exists() {
+            // Incremental builds may skip build.rs and not re-emit sidecar DLLs (e.g. WebView2Loader.dll);
+            // copy the intact rotated DLL back so the target directory never ends up missing it.
+            match fs::copy(&rec.backup, &rec.original) {
+                Ok(_) => println!(
+                    "[xtask] 增量编译未重新生成 {}，已从备份副本恢复",
+                    rec.original
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                ),
+                Err(e) => eprintln!(
+                    "[xtask] 警告: 未能恢复侧车文件 {}: {e}",
+                    rec.original.display()
+                ),
+            }
+        }
     }
     ExitCode::SUCCESS
 }
@@ -322,6 +366,16 @@ mod tests {
         assert!(!is_old_backup_for(
             "rpc-mcp-gui.20261126-140530.old.exe",
             "rpc-mcp"
+        ));
+        assert!(is_old_backup_for_ext(
+            "WebView2Loader.20261209-135159.old.dll",
+            "WebView2Loader",
+            "dll"
+        ));
+        assert!(!is_old_backup_for_ext(
+            "WebView2Loader.dll",
+            "WebView2Loader",
+            "dll"
         ));
     }
 

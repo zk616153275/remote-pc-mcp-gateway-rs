@@ -134,12 +134,12 @@ impl ChromeBrokerConfig {
         if !bsk.home.trim().is_empty() {
             env.push(("BSK_HOME".to_string(), bsk.home.trim().to_string()));
         }
-        if bsk.daemon_idle_secs > 0 {
-            env.push((
-                "BSK_DAEMON_IDLE".to_string(),
-                format!("{}s", bsk.daemon_idle_secs),
-            ));
-        }
+        let daemon_idle = if bsk.daemon_idle_secs == 0 {
+            "365d".to_string()
+        } else {
+            format!("{}s", bsk.daemon_idle_secs)
+        };
+        env.push(("BSK_DAEMON_IDLE".to_string(), daemon_idle));
         if bsk.session_idle_secs > 0 {
             env.push((
                 "BSK_SESSION_IDLE".to_string(),
@@ -169,6 +169,7 @@ struct RunningSidecar {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingMap,
+    daemon_gen: u64,
     _job: Option<ChildJobGuard>,
 }
 
@@ -194,12 +195,28 @@ impl SidecarBackend {
     }
 
     async fn ensure_started(&self) -> Result<(Arc<Mutex<ChildStdin>>, PendingMap)> {
+        let current_daemon_gen = self
+            .cfg
+            .bsk_daemon
+            .as_ref()
+            .map(|s| s.generation())
+            .unwrap_or(0);
         let mut guard = self.inner.lock().await;
         if let Some(ref mut running) = *guard {
-            if running.child.try_wait().ok().flatten().is_none() {
+            if running.daemon_gen == current_daemon_gen
+                && running.child.try_wait().ok().flatten().is_none()
+            {
                 return Ok((Arc::clone(&running.stdin), Arc::clone(&running.pending)));
             }
-            warn!("Browser MCP sidecar exited unexpectedly; respawning");
+            if running.daemon_gen != current_daemon_gen {
+                info!(
+                    "bsk daemon generation changed ({} -> {}); recycling bsk mcp sidecar",
+                    running.daemon_gen, current_daemon_gen
+                );
+                let _ = running.child.kill().await;
+            } else {
+                warn!("Browser MCP sidecar exited unexpectedly; respawning");
+            }
             *guard = None;
         }
 
@@ -340,6 +357,7 @@ impl SidecarBackend {
             child,
             stdin: Arc::clone(&stdin),
             pending: Arc::clone(&pending),
+            daemon_gen: current_daemon_gen,
             _job: job,
         });
 
@@ -388,6 +406,11 @@ impl SidecarBackend {
     }
 
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        if self.cfg.backend == ChromeBackendKind::Bsk {
+            if let Some(ref sup) = self.cfg.bsk_daemon {
+                sup.ensure_running().await;
+            }
+        }
         let (stdin, pending) = self.ensure_started().await?;
         let res = self
             .send_rpc(&stdin, &pending, method, params, self.cfg.timeout_ms)

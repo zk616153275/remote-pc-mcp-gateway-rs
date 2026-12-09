@@ -16,7 +16,7 @@
   "bsk": {
     "bin": "bsk",
     "home": "",
-    "daemonIdleSecs": 600,
+    "daemonIdleSecs": 0,
     "sessionIdleSecs": 300,
     "strictVersionCheck": false
   },

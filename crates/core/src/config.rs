@@ -106,7 +106,8 @@ impl Default for BskConfig {
         Self {
             bin: "bsk".to_string(),
             home: String::new(),
-            daemon_idle_secs: 600,
+            // 0 = keep managed daemon alive for the gateway lifetime (BSK_DAEMON_IDLE=365d)
+            daemon_idle_secs: 0,
             session_idle_secs: 300,
             strict_version_check: false,
         }
